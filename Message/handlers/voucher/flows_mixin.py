@@ -2,6 +2,7 @@
 from .io_exec import _io
 from .modes import _SERVICE_MODE_AUTO
 from .modes import _SERVICE_MODE_SHIP
+from .modes import _SERVICE_MODE_VOUCHER
 from .parsers import _extract_order_sn
 from .parsers import _parse_json_content
 from .texts import _SHIP_SERIAL_GUIDE
@@ -12,10 +13,38 @@ from typing import Dict
 
 class FlowsMixin:
     async def _handle_order_no_only(self, shop_id: str, user_id: str, from_uid: str,
-                                    order_sn: str, session_id: str) -> bool:
+                                    order_sn: str, session_id: str,
+                                    goods_id=None, spec: str = "",
+                                    goods_name: str = "") -> bool:
         """客户只发订单号：核对本地历史单，已发货的能直接补出报告"""
         self._record_message(session_id, "user", order_sn)
         found = self._order_by_sn(shop_id, order_sn)
+
+        # 新口径：只有订单、没有序列号 → 只提示补序列号，不查询、不发货
+        # （也省掉一次订单查询，少撞风控）。该单若已有序列号/已发货，仍可补报告。
+        try:
+            from .handler import _serial_first_enabled
+        except Exception:
+            _serial_first_enabled = lambda: False   # noqa: E731
+        if _serial_first_enabled() and not (found and found.get("sn_imei")):
+            known = self._known_serial(shop_id, from_uid, order_sn)
+            if known:
+                # 该客户之前发过序列号：直接按「序列号+订单」走查询→发货，别再问一遍
+                self.logger.info(
+                    f"[发货] 只有订单，但客户之前发过序列号 {known!r}：直接查询并核对发货 "
+                    f"order_sn={order_sn}")
+                return await self._handle_serial_then_ship(
+                    known, order_sn, goods_id, spec, goods_name,
+                    shop_id, user_id, from_uid, session_id)
+            guide = (
+                f"✅ 已记录订单号：{order_sn}\n"
+                f"请把手机序列号/IMEI 发我，我马上查询并把报告发您（发货也按这单核对）"
+            )
+            await self._send(shop_id, user_id, from_uid, guide)
+            self._record_message(session_id, "assistant", guide)
+            self.logger.info(
+                f"[发货] 只有订单、没有序列号：提示补序列号，不查询不发货 order_sn={order_sn}")
+            return True
 
         # 本地没有这单：先去平台核对订单号（客户常把订单号复制半截，直接「已记录」会建错单）
         if not found:
@@ -30,9 +59,9 @@ class FlowsMixin:
             if detail is None and not cooling:
                 self.logger.info(f"[发货] 订单号平台查不到，请客户核对 order_sn={order_sn}")
                 guide = (
-                    f"⚠️ 订单号 {order_sn} 在平台上没查到，可能是没复制全\n"
-                    f"麻烦重新复制完整订单号发我（点击聊天框右下角「+」→ 选择「订单」→ 发送订单卡片），"
-                    f"或直接把订单卡片转发给我～"
+                    f"⚠️ 这一单我在平台上没查到\n"
+                    f"麻烦把这一单的【订单卡片】发我（点击聊天框右下角「+」→ 选择「订单」→ 发送订单卡片），"
+                    f"或把【完整订单号】发我，我按订单核对～"
                 )
                 await self._send(shop_id, user_id, from_uid, guide)
                 self._record_message(session_id, "assistant", guide)
@@ -66,6 +95,21 @@ class FlowsMixin:
                 await self._send(shop_id, user_id, from_uid, reply)
                 self._record_message(session_id, "assistant", reply)
             return True
+
+        # 该客户之前发过的序列号（存在 orders 表里）：直接用它，别再问一遍
+        if not sn_of_row and bind_id is not None:
+            known = self._known_serial(shop_id, from_uid, order_sn)
+            if known:
+                self._attach_serial(bind_id, known)
+                self.logger.info(
+                    f"[发货] 客户之前用过序列号 {known!r}，已记到本单并请客户确认 "
+                    f"order_sn={order_sn} order_id={bind_id}")
+                reply, _status = await self._ship_with_confirm(
+                    known, order_sn, bind_id, shop_id, user_id, from_uid)
+                if reply:
+                    await self._send(shop_id, user_id, from_uid, reply)
+                    self._record_message(session_id, "assistant", reply)
+                return True
 
         if found:
             state = "已发货" if found.get("status") in (1, 4) else "待发货"
@@ -102,6 +146,22 @@ class FlowsMixin:
             self.logger.info(f"[发货] 订单信息无法处理，放行 order_sn={order_sn!r} from_uid={from_uid}")
             return False
         try:
+            from .handler import _mark_handled, _recently_handled
+
+            _msg_id = ""
+            try:
+                _msg_id = str(getattr(context.kwargs, "msg_id", "") or "")
+            except Exception:
+                _msg_id = ""
+            dup_key = f"order_info:{shop_id}:{from_uid}:{_msg_id}:{order_sn}"
+            if _recently_handled(dup_key, ttl=600):
+                self.logger.info(
+                    f"[发货] 订单卡重复推送，10 分钟内已应答过，静默跳过 order_sn={order_sn}")
+                return True
+            _mark_handled(dup_key)
+        except ImportError:
+            pass
+        try:
             goods_name = str(data.get("goods_name") or "")
             goods_id = data.get("goods_id")
             spec = str(data.get("spec") or "")
@@ -109,7 +169,9 @@ class FlowsMixin:
             self._record_message(session_id, "user", str(context.content or ""))
             # 订单卡里带 goods_id：顺手把本单的服务模式落库，
             # 之后客户只发序列号时就能按这张单的模式判定，不再依赖商品ID或订单接口
-            order_mode = self._resolve_service_mode(shop_id, goods_id) if goods_id else None
+            # 未配置时保持 None，不要通过兼容默认值把验机订单误判成卡券核销。
+            order_mode = self._resolve_service_mode_optional(shop_id, goods_id) if goods_id else None
+            query_key = self._query_type_key(goods_id, spec) if goods_id else None
             # 平台会重复推送同一张订单卡：已发货的单直接告知，
             # 不新建空单，也不再向客户索要已经发过的序列号
             shipped = self._order_by_sn(shop_id, order_sn)
@@ -126,27 +188,63 @@ class FlowsMixin:
 
             # 客户先发序列号、后发订单卡是常见节奏：能补到已有单上就不新建单
             pending_id, _pending_sn = self._bind_order_sn(
-                shop_id, from_uid, order_sn, service_mode=order_mode)
+                shop_id, from_uid, order_sn, service_mode=order_mode, query_key=query_key)
             if pending_id is None:
                 pending_sn, _coupon, pending_id, _updates = await self._upsert_order(
-                    None, None, shop_id, from_uid, order_sn=order_sn, service_mode=order_mode)
+                    None, None, shop_id, from_uid, order_sn=order_sn,
+                    service_mode=order_mode, query_key=query_key)
             else:
                 pending_sn = self._sn_of_order(pending_id)
 
-            # 该单已经有序列号、且本商品就是「仅发货/二选一兼容」→ 直接发货闭环，
-            # 不再让客户把已经发过的序列号重发一遍。
-            # 同一订单号重复发货由 _do_ship 内部拦截（_order_already_shipped / _already_shipped）。
-            existing_sn = (pending_sn or "").strip()
-            if existing_sn and order_mode in (_SERVICE_MODE_SHIP, _SERVICE_MODE_AUTO):
+            # 订单卡可能没有商品ID，无法在本次消息解析出服务模式。此时回退到
+            # 已绑定订单行的 service_mode；序列号先到时该字段由
+            # _save_standalone_serial 写入，不能因为本次 order_mode=None 而丢失。
+            row = self._order_row(pending_id)
+            effective_mode = (
+                order_mode if order_mode is not None
+                else row.get("service_mode")
+            )
+
+            # 客户先发序列号、后发订单卡是常见节奏。即使这张卡属于另一种查询套餐，
+            # 也要把已记录的序列号复制到本订单行，再按本订单的套餐查询。
+            existing_sn = (pending_sn or row.get("sn_imei") or "").strip()
+            if not existing_sn:
+                known = self._known_serial(shop_id, from_uid)
+                if known:
+                    self._attach_serial(pending_id, known)
+                    existing_sn = known
+                    self.logger.info(
+                        f"[订单] 订单卡复用客户已记录序列号 order_sn={order_sn} "
+                        f"sn={known!r} query_key={query_key!r}")
+
+            # 订单和序列号齐全后立即按本订单套餐查询；待发货状态只在真正发货前校验。
+            # 商品模式未配置时，只要商品+规格已经有 GSX 查询编码，也按验机订单处理，
+            # 不要把它降级成「还缺卡券」的核销流程。
+            query_cfg = self._get_query_config(str(goods_id or ""), spec or "") if goods_id else {}
+            has_query_config = bool(
+                query_cfg.get("server_id") or query_cfg.get("zhenxin_server_id")
+            )
+            if existing_sn and (
+                    effective_mode in (_SERVICE_MODE_SHIP, _SERVICE_MODE_AUTO)
+                    or (effective_mode is None and has_query_config)):
                 self.logger.info(
-                    f"[发货] 订单卡到达，该单已有序列号 {existing_sn!r} mode={order_mode}，"
-                    f"先请客户确认 order_sn={order_sn} order_id={pending_id}")
-                reply, _status = await self._ship_with_confirm(
-                    existing_sn, order_sn, pending_id, shop_id, user_id, from_uid,
-                    goods_id=goods_id, spec=spec, goods_name=goods_name)
-                if reply:
-                    await self._send(shop_id, user_id, from_uid, reply)
-                    self._record_message(session_id, "assistant", reply)
+                    f"[订单] 订单卡到达，序列号已齐全，按订单套餐查询 order_sn={order_sn} "
+                    f"sn={existing_sn!r} mode={effective_mode} has_query_config={has_query_config}")
+                return await self._handle_serial_then_ship(
+                    existing_sn, order_sn, goods_id, spec, goods_name,
+                    shop_id, user_id, from_uid, session_id)
+
+            # 已经拿到序列号时，任何后续分支都不能再次使用 _SHIP_SERIAL_GUIDE。
+            # 卡券商品应改要卡券；模式暂时未知时只提示正在核对，避免客户重复发送序列号。
+            if existing_sn:
+                guide = (
+                    f"✅ 已记录您的订单号：{order_sn}\n"
+                    f"序列号/IMEI：{existing_sn} 也已收到，无需重复发送。\n"
+                    + ("请把商品卡券号发我完成核销。" if effective_mode == _SERVICE_MODE_VOUCHER
+                       else "我正在核对订单信息，请稍等。")
+                )
+                await self._send(shop_id, user_id, from_uid, guide)
+                self._record_message(session_id, "assistant", guide)
                 return True
 
             guide = (f"✅ 已记录您的订单号：{order_sn}\n"
@@ -181,8 +279,9 @@ class FlowsMixin:
             lines = "\n".join(self._order_line(i, o) for i, o in enumerate(orders[:5], 1))
             text = (
                 f"📦 查到您名下有 {len(orders)} 笔待发货订单：\n{lines}\n\n"
-                "麻烦回复要查的那一笔【订单号】并把手机序列号/IMEI 发我，"
-                "我核对后请您确认，确认了就发货并出报告～"
+                "麻烦把要查的那笔的【订单卡片】发我"
+                "（点击聊天框右下角「+」→ 选择「订单」→ 发送订单卡片），"
+                "再把手机序列号/IMEI 发我，我核对后请您确认，确认了就发货并出报告～"
             )
         elif status == "stale":
             text = (
@@ -202,12 +301,13 @@ class FlowsMixin:
         elif status == "unavailable":
             text = (
                 "📦 后台订单暂时没查到（查询被限流），稍后我再帮您核～\n"
-                "您也可以直接把【订单卡片】或【订单号】发我，我按订单核对后马上处理。"
+                "您也可以直接把【订单卡片】发我（点击聊天框右下角「+」→ 选择「订单」→ 发送订单卡片），"
+                "我按订单核对后马上处理。"
             )
         else:
             text = (
                 "📦 后台没查到您名下待发货的订单哦～\n"
-                "麻烦把【订单卡片】或【订单号】发我（点击聊天框右下角「+」→ 选择「订单」→ 发送订单卡片），"
+                "麻烦把【订单卡片】发我（点击聊天框右下角「+」→ 选择「订单」→ 发送订单卡片），"
                 "我按订单核对后马上帮您处理。"
             )
 

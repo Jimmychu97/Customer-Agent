@@ -275,6 +275,7 @@ class AIReplyHandler(BaseHandler):
                     return ""
                 has_sn = bool(order.sn_imei)
                 has_coupon = bool(order.coupons)
+                has_order = bool(order.order_sn)
 
                 # 服务模式按「客户下单的商品」分流：发货单不索要卡券
                 from core.service_mode import SERVICE_MODE_SHIP, SERVICE_MODE_VOUCHER
@@ -285,21 +286,22 @@ class AIReplyHandler(BaseHandler):
                             "🔔 待发货，还缺序列号/IMEI！\n"
                             "拨号输入 *#06# 可查 IMEI，或设置 → 通用 → 关于本机 → 序列号，发给我即可完成查询。"
                         )
-                    if not order.order_sn:
+                    if not has_order:
                         return (
                             "🔔 待发货，还缺拼多多订单！\n"
                             "点聊天框右下角「+」→ 选「订单」→ 把这笔单的订单卡片发我，即可完成发货。"
                         )
                     return ""
 
-                # 服务模式未确定（商品没配置）：不默认索要卡券，让客户发订单卡片（卡里带商品ID）
+                # 服务模式未确定（商品没配置）：有订单和序列号就交给验机流程，
+                # 不再因为没有 service_mode 而错误提示客户补卡券。
                 if order.service_mode != SERVICE_MODE_VOUCHER:
-                    if has_sn and not has_coupon:
+                    if has_sn and not has_order:
                         return (
                             "🔔 还缺拼多多订单！\n"
                             "点聊天框右下角「+」→ 选「订单」→ 把这笔单的订单卡片发我，即可完成发货与查询。"
                         )
-                    if has_coupon and not has_sn:
+                    if has_order and not has_sn:
                         return (
                             "🔔 还缺序列号/IMEI！\n"
                             "拨号输入 *#06# 可查 IMEI，或设置 → 通用 → 关于本机 → 序列号。"
