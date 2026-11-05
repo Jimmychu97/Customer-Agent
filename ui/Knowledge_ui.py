@@ -63,6 +63,7 @@ class SyncWorker(QThread):
         """运行同步"""
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
+        result = None
 
         def progress_callback(progress: SyncProgress):
             self.progress_updated.emit(
@@ -73,18 +74,42 @@ class SyncWorker(QThread):
                 progress.phase,
             )
 
-        result = loop.run_until_complete(
-            self.product_sync.sync_shop(
-                shop_id=int(self.pdd_shop_id),
-                shop_db_id=self.shop_db_id,
-                user_id=self.user_id,
-                is_full_sync=self.is_full_sync,
-                progress_callback=progress_callback,
+        try:
+            result = loop.run_until_complete(
+                self.product_sync.sync_shop(
+                    shop_id=int(self.pdd_shop_id),
+                    shop_db_id=self.shop_db_id,
+                    user_id=self.user_id,
+                    is_full_sync=self.is_full_sync,
+                    progress_callback=progress_callback,
+                )
             )
-        )
+        except (ConnectionResetError, OSError, asyncio.InvalidStateError) as e:
+            # Windows ProactorEventLoop 在线程退出/应用关闭时可能抛 WinError 995；
+            # 这属于同步线程被中止，不应再冒泡成界面未捕获异常。
+            logger.warning(f"知识库同步线程被中止: {e}")
+            self.sync_finished.emit(0, 0, True)
+            return
+        except Exception as e:
+            logger.opt(exception=True).error(f"知识库同步失败: {e}")
+            self.sync_finished.emit(0, 1, False)
+            return
+        finally:
+            try:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending and not loop.is_closed():
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            except (ConnectionResetError, OSError, asyncio.InvalidStateError):
+                pass
+            finally:
+                if not loop.is_closed():
+                    loop.close()
+                asyncio.set_event_loop(None)
 
-        loop.close()
-        self.sync_finished.emit(result.success, result.failed, result.cancelled)
+        if result is not None:
+            self.sync_finished.emit(result.success, result.failed, result.cancelled)
 
 
 class ProductDetailDialog(QDialog):
