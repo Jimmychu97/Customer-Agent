@@ -18,7 +18,9 @@ FINAL_ORDER_STATUSES = (1, 4)
 class OrdersMixin:
     @staticmethod
     def _select_order(session, order_model, shop_id: str, from_uid: str,
-                      sn: Optional[str], coupon_no: Optional[str]):
+                      sn: Optional[str], coupon_no: Optional[str],
+                      query_key: Optional[str] = None,
+                      order_sn: Optional[str] = None):
         """在同一 session 内按优先级选出本条消息应归属的订单
 
         1. 卡券号精确匹配（不限时间）：同一张券永远复用同一行，不新建单号
@@ -71,6 +73,28 @@ class OrdersMixin:
                 if waiting.coupons and not waiting.sn_imei:
                     return waiting
 
+        # 订单号是本次消息最强的绑定依据。查询项目尚未拿到时也只能续接同一订单，
+        # 不能因序列号相同把它写到客户上一笔不同套餐的订单里。
+        if order_sn and not query_key:
+            found = (base.filter(order_model.order_sn == order_sn)
+                     .order_by(order_model.id.desc()).first())
+            return found
+
+        if sn and query_key:
+            # 同一设备可购买激活锁、全面验机等不同项目。先按订单号+项目续接订单卡，
+            # 再按序列号+项目复用；绝不能跨项目覆盖此前的记录。
+            scoped = base.filter(order_model.query_key == query_key)
+            if order_sn:
+                found = (scoped.filter(order_model.order_sn == order_sn)
+                         .order_by(order_model.id.desc()).first())
+                if found is not None:
+                    return found
+            found = (scoped.filter(order_model.sn_imei == sn)
+                     .order_by(order_model.id.desc()).first())
+            if found is not None:
+                return found
+            return None
+
         if sn:
             found = base.filter(order_model.sn_imei == sn).order_by(order_model.id.desc()).first()
             if found is not None:
@@ -115,6 +139,7 @@ class OrdersMixin:
         from_uid: str,
         order_sn: Optional[str] = None,
         service_mode: Optional[int] = None,
+        query_key: Optional[str] = None,
     ) -> Tuple[str, str, Optional[int], list]:
         """建单或复用已有单（同一卡券/序列号永远复用同一行，防重复建单）
 
@@ -125,6 +150,7 @@ class OrdersMixin:
             from_uid: 客户 UID
             order_sn: 拼多多订单号（仅发货流程使用；缺省 None 时行为与既有完全一致）
             service_mode: 本单所属服务模式（1-发货 / 0-核销），用于后续提示语分流
+            query_key: 查询项目身份键。相同序列号的不同套餐不得复用同一条订单记录。
 
         Returns:
             (final_sn, final_coupon, order_id, updates)
@@ -138,7 +164,9 @@ class OrdersMixin:
                 from database.models import Order
 
                 with db_manager.session_scope() as session:
-                    order = self._select_order(session, Order, shop_id, from_uid, sn, coupon_no)
+                    order = self._select_order(
+                        session, Order, shop_id, from_uid, sn, coupon_no,
+                        query_key=query_key, order_sn=order_sn)
 
                     if order is None:
                         order = Order(
@@ -152,6 +180,8 @@ class OrdersMixin:
                             order.order_sn = order_sn
                         if service_mode is not None:
                             order.service_mode = service_mode
+                        if query_key:
+                            order.query_key = query_key
                         session.add(order)
                         session.flush()
                         self.logger.info(f"[核销] 新建 Order sn={sn!r} coupon={coupon_no!r}")
@@ -210,12 +240,39 @@ class OrdersMixin:
                     if service_mode is not None and order.service_mode != service_mode:
                         order.service_mode = service_mode
                         session.flush()
+                    # 查询项目只在相同项目行上写入；选择逻辑已经保证不同项目不会复用。
+                    if query_key and not order.query_key:
+                        order.query_key = query_key
+                        session.flush()
 
                     return order.sn_imei or "", order.coupons or "", order.id, updates
             except Exception as e:
                 self.logger.opt(exception=True).error(f"[核销] 建单失败: {e}")
                 # 异常时返回空值，避免用未经落库的数据触发核销
                 return "", "", None, []
+
+    def _set_order_query_key(self, order_id: Optional[int], query_key: str) -> None:
+        """为已按订单号创建的记录补写查询项目身份，不覆盖已有的不同项目。"""
+        if not order_id or not query_key:
+            return
+        try:
+            from database import db_manager
+            from database.models import Order
+
+            with db_manager.session_scope() as session:
+                order = session.query(Order).filter_by(id=order_id).first()
+                if order is None:
+                    return
+                if not order.query_key:
+                    order.query_key = query_key
+                    self.logger.info(
+                        f"[订单] 已补写查询项目 order_id={order_id} query_key={query_key!r}")
+                elif order.query_key != query_key:
+                    self.logger.warning(
+                        f"[订单] 查询项目不一致，不覆盖原记录 order_id={order_id} "
+                        f"old={order.query_key!r} new={query_key!r}")
+        except Exception as e:
+            self.logger.warning(f"[订单] 补写查询项目失败 order_id={order_id}: {e}")
 
     def _get_pending_order_state(self, shop_id: str, from_uid: str) -> Optional[str]:
         """查询当前可续接/可纠正订单的缺失项
@@ -255,17 +312,20 @@ class OrdersMixin:
 
     def _bind_order_sn(self, shop_id: str, from_uid: str, order_sn: str,
                        sn: Optional[str] = None,
-                       service_mode: Optional[int] = None) -> Tuple[Optional[int], str]:
+                       service_mode: Optional[int] = None,
+                       query_key: Optional[str] = None) -> Tuple[Optional[int], str]:
         """把订单号绑到该客户「已有序列号」的那张未完成单上
 
-        与 _pend_ship_order 的区别：**不限 120 分钟窗口**。
-        客户「先发序列号、隔一会儿再发订单号」是常态，窗口一过就匹配不到，
-        会新建一条只有订单号的空单，然后两边互相要求对方重发——死循环就是这么来的。
+        与 _pend_ship_order 的区别：**同一订单号 / 同一序列号**的匹配不限 120 分钟窗口
+        （客户「先发序列号、隔一会儿再发订单号」是常态，窗口一过就匹配不到，
+        会新建一条只有订单号的空单，然后两边互相要求对方重发——死循环就是这么来的）。
+        但「随便找一张有序列号的未完成单」这条兜底必须限窗口，且绝不改写已有的
+        其它订单号：否则几天前那笔单的序列号会被绑到今天的新订单上。
 
         Args:
             order_sn: 拼多多订单号
             sn: 本条消息里的序列号（可选，给了就优先按序列号精确匹配）
-            service_mode: 要写入的服务模式（可选）
+            query_key: 要写入的查询项目身份（可选）。
 
         Returns:
             (order_id, 该单已有的序列号)；找不到可绑定的单时返回 (None, "")
@@ -273,6 +333,7 @@ class OrdersMixin:
         if not order_sn:
             return None, ""
         try:
+            from datetime import datetime as dt, timedelta
             from database import db_manager
             from database.models import Order
 
@@ -283,12 +344,21 @@ class OrdersMixin:
                     Order.status.notin_((1, 4)),
                 )
                 order = None
-                if sn:
-                    order = base.filter(Order.sn_imei == sn).order_by(Order.id.desc()).first()
+                if query_key:
+                    order = (base.filter(Order.query_key == query_key,
+                                         Order.order_sn == order_sn)
+                             .order_by(Order.id.desc()).first())
+                if sn and order is None:
+                    scoped = base.filter(Order.query_key == query_key) if query_key else base
+                    order = scoped.filter(Order.sn_imei == sn).order_by(Order.id.desc()).first()
                 if order is None:
-                    # 该客户最近一张「有序列号、还没订单号」的未完成单
+                    # 该客户最近一张「有序列号、还没订单号」的未完成单（限续接窗口内，
+                    # 免得把几天前的老行绑上今天的新订单号）
+                    since = dt.now() - timedelta(minutes=PENDING_WINDOW_MINUTES)
+                    scoped = base.filter(Order.query_key == query_key) if query_key else base
                     order = (
-                        base.filter(Order.sn_imei != "")
+                        scoped.filter(Order.sn_imei != "")
+                        .filter(Order.created_at >= since)
                         .filter((Order.order_sn.is_(None)) | (Order.order_sn == ""))
                         .order_by(Order.id.desc())
                         .first()
@@ -296,6 +366,13 @@ class OrdersMixin:
                 if order is None:
                     return None, ""
 
+                # 已经是别的订单号的行：绝不改写成今天的订单号（会把这台机器的序列号
+                # 从原订单上偷走，两笔单从此都对不上）。宁可新建一行，交给上层核对。
+                if order.order_sn and order.order_sn != order_sn:
+                    self.logger.info(
+                        f"[发货] 订单号不覆盖已有绑定 order_id={order.id} "
+                        f"已有={order.order_sn!r} 本次={order_sn!r} sn={order.sn_imei!r}")
+                    return None, ""
                 if order.order_sn != order_sn:
                     self.logger.info(
                         f"[发货] 订单号绑定到已有单 order_id={order.id} "
@@ -305,12 +382,157 @@ class OrdersMixin:
                     order.sn_imei = sn
                 if service_mode is not None and order.service_mode != service_mode:
                     order.service_mode = service_mode
+                if query_key and not order.query_key:
+                    order.query_key = query_key
                 session.flush()
                 return order.id, order.sn_imei or ""
         except Exception as e:
             self.logger.warning(
                 f"[发货] 绑定订单号失败 order_sn={order_sn!r} sn={sn!r}: {e}")
             return None, ""
+
+    def _pending_order_for_serial(self, shop_id: str, from_uid: str, sn: str) -> Optional[Dict[str, Any]]:
+        """找出客户刚提交、已经有订单号但还没绑定序列号的待处理订单。
+
+        订单卡和序列号进入不同消费者任务时，序列号确认可能先完成；
+        这里用客户会话 + 最近窗口把两条消息重新合并，避免再次索要订单卡。
+        """
+        if not shop_id or not from_uid or not sn:
+            return None
+        try:
+            from datetime import datetime as dt, timedelta
+            from database import db_manager
+            from database.models import Order
+
+            since = dt.now() - timedelta(minutes=PENDING_WINDOW_MINUTES)
+            with db_manager.session_scope() as session:
+                rows = (session.query(Order)
+                        .filter(
+                            Order.shop_id == str(shop_id),
+                            Order.session_id == str(from_uid),
+                            Order.status.notin_(FINAL_ORDER_STATUSES),
+                            Order.created_at >= since,
+                            Order.order_sn.isnot(None),
+                            Order.order_sn != "",
+                        )
+                        .order_by(Order.id.desc())
+                        .limit(10)
+                        .all())
+                for order in rows:
+                    # 优先命中同一序列号；订单卡先到但还没绑定序列号时，
+                    # 只接续无卡券的最近订单，避免串到客户另一笔核销单。
+                    if order.sn_imei == str(sn) or (
+                            not order.sn_imei and not order.coupons):
+                        return {
+                            "order_id": order.id,
+                            "order_sn": order.order_sn or "",
+                            "goods_id": None,
+                            "spec": "",
+                            "query_key": order.query_key or "",
+                        }
+        except Exception as e:
+            self.logger.debug(
+                f"[发货] 查找序列号对应待处理订单失败 shop_id={shop_id} "
+                f"from_uid={from_uid} sn={sn!r}: {e}")
+        return None
+
+    def _known_serial(self, shop_id: str, from_uid: str,
+                      order_sn: Optional[str] = None) -> str:
+        """该客户最近用过的序列号（存在 orders 表里，重启也不会忘）
+
+        顺序：这一单自己的序列号 → 该客户最近一张有序列号的单。
+        客户反复查同一台机时不必再让他重发一遍（线上 15:19 就是「明明发了序列号
+        又被要一次」）。
+        """
+        try:
+            from database import db_manager
+            from database.models import Order
+
+            with db_manager.session_scope() as session:
+                base = session.query(Order).filter(
+                    Order.shop_id == shop_id, Order.session_id == from_uid,
+                    Order.sn_imei.isnot(None), Order.sn_imei != "",
+                )
+                if order_sn:
+                    row = (base.filter(Order.order_sn == order_sn)
+                           .order_by(Order.id.desc()).first())
+                    if row is not None and row.sn_imei:
+                        return str(row.sn_imei)
+                row = base.order_by(Order.id.desc()).first()
+                return str(row.sn_imei) if row is not None and row.sn_imei else ""
+        except Exception as e:
+            self.logger.debug(f"[发货] 读取客户历史序列号失败 from_uid={from_uid}: {e}")
+            return ""
+
+    def _attach_serial(self, order_id: Optional[int], sn: str) -> bool:
+        """把序列号写到这张单上（orders.sn_imei），下次一条 SQL 就能查出来"""
+        if not order_id or not sn:
+            return False
+        try:
+            from database import db_manager
+            from database.models import Order
+
+            with db_manager.session_scope() as session:
+                order = session.query(Order).filter_by(id=order_id).first()
+                if order is None:
+                    return False
+                if order.sn_imei == sn:
+                    return True
+                order.sn_imei = str(sn)
+                session.flush()
+                self.logger.info(f"[发货] 序列号已记到订单 order_id={order_id} sn={sn}")
+                return True
+        except Exception as e:
+            self.logger.warning(f"[发货] 记录序列号失败 order_id={order_id} sn={sn!r}: {e}")
+            return False
+
+    def _bind_typed_serial_to_pending_order(self, sn: str, shop_id: str, from_uid: str) -> Optional[int]:
+        """客户**自己打出来**的序列号优先：并回刚收到的那张待处理订单行
+
+        订单卡和序列号是两条独立的消息任务。订单卡先到时，系统会按「客户以前用过的
+        序列号」把老机器的序列号填进新单（_known_serial），此时客户真正发来的新序列号
+        必须能把这一格覆盖掉——否则订单行上永远留着老序列号，后面订单卡一到就按老
+        序列号查，客户新发的这台机器永远查不到（2026-11-09 09:24 线上事故：
+        客户新发 J2YJNXKXPC，系统却一直拿 11/05 查过的 GJH93P43GH 去查/发货）。
+
+        只认：同一客户、未完成、无卡券、续接窗口内、且已经有订单号的那一行；
+        没有这样的行就返回 None，由调用方照旧单独起一行等客户补订单号。
+        """
+        if not sn:
+            return None
+        try:
+            from datetime import datetime as dt, timedelta
+            from database import db_manager
+            from database.models import Order
+
+            since = dt.now() - timedelta(minutes=PENDING_WINDOW_MINUTES)
+            with db_manager.session_scope() as session:
+                order = (session.query(Order)
+                         .filter(Order.shop_id == str(shop_id),
+                                 Order.session_id == str(from_uid),
+                                 Order.status.notin_(FINAL_ORDER_STATUSES),
+                                 Order.created_at >= since,
+                                 Order.coupons == "",
+                                 Order.order_sn.isnot(None),
+                                 Order.order_sn != "")
+                         .order_by(Order.id.desc())
+                         .first())
+                if order is None:
+                    return None
+                if order.sn_imei != sn:
+                    self.logger.info(
+                        f"[订单] 客户发的序列号覆盖订单行上自动带出的旧序列号 "
+                        f"order_id={order.id} order_sn={order.order_sn!r} "
+                        f"{order.sn_imei!r} -> {sn!r}")
+                    order.sn_imei = str(sn)
+                if order.service_mode != _SERVICE_MODE_SHIP:
+                    order.service_mode = _SERVICE_MODE_SHIP
+                session.flush()
+                return order.id
+        except Exception as e:
+            self.logger.warning(
+                f"[订单] 序列号并回待处理订单失败 sn={sn!r}: {e}")
+            return None
 
     def _pend_ship_order(self, shop_id: str, from_uid: str, sn: Optional[str] = None,
                          order_sn: Optional[str] = None) -> Tuple[Optional[int], Optional[str]]:
@@ -358,6 +580,7 @@ class OrdersMixin:
                     "order_sn": order.order_sn or "",
                     "status": order.status,
                     "service_mode": order.service_mode,
+                    "query_key": order.query_key or "",
                 }
         except Exception as e:
             self.logger.debug(f"[发货] 读取订单行失败 order_id={order_id}: {e}")
@@ -402,6 +625,7 @@ class OrdersMixin:
                     "sku_id": order.sku_id or "",
                     "gsx_result": order.gsx_result or "",
                     "service_mode": order.service_mode,
+                    "query_key": order.query_key or "",
                 }
         except Exception as e:
             self.logger.debug(f"[发货] 按订单号查单失败 order_sn={order_sn}: {e}")
@@ -477,7 +701,8 @@ class OrdersMixin:
         return alive
 
     def _save_standalone_serial(self, sn: str, shop_id: str, from_uid: str,
-                                order_id: Optional[int] = None) -> Optional[int]:
+                                order_id: Optional[int] = None,
+                                query_key: Optional[str] = None) -> Optional[int]:
         """把序列号存到指定订单行（不传 order_id 就单独起一行，等客户指定订单号后再绑）
 
         多笔待发货单时不能把序列号随手挂到某一笔上，否则会发错货；
@@ -501,11 +726,13 @@ class OrdersMixin:
                                Order.session_id == str(from_uid),
                                Order.sn_imei == sn,
                                Order.status.notin_((1, 4)))
+                       .filter(Order.query_key == query_key if query_key else Order.query_key.is_(None))
                        .order_by(Order.id.desc())
                        .first())
                 if row is None:
                     row = Order(shop_id=str(shop_id), session_id=str(from_uid), sn_imei=sn,
-                                coupons="", status=0, service_mode=_SERVICE_MODE_SHIP)
+                                coupons="", status=0, service_mode=_SERVICE_MODE_SHIP,
+                                query_key=query_key or None)
                     session.add(row)
                     session.flush()
                 elif not row.order_sn:
@@ -535,6 +762,7 @@ class OrdersMixin:
                     "sku_id": order.sku_id or "",
                     "gsx_result": order.gsx_result or "",
                     "service_mode": order.service_mode,
+                    "query_key": order.query_key or "",
                 }
         except Exception as e:
             self.logger.debug(f"[发货] 按主键查单失败 order_id={order_id}: {e}")
@@ -564,6 +792,7 @@ class OrdersMixin:
                     "sku_id": order.sku_id or "",
                     "gsx_result": order.gsx_result or "",
                     "service_mode": order.service_mode,
+                    "query_key": order.query_key or "",
                 }
         except Exception as e:
             self.logger.debug(f"[发货] 查询历史已发货单失败 from_uid={from_uid}: {e}")
@@ -604,28 +833,36 @@ class OrdersMixin:
 
         订单列表接口没有买家UID（只有脱敏昵称），不能按客户精确反查；
         因此只在全店只有一笔待发货订单时采用，多笔一律放弃，避免把别人的单发掉。
+
+        **归属校验不能省**：以前这里把「本地已出现过的订单号」排除掉再取剩下的唯一一笔，
+        等于「客户自己的单不算，把别人的单当他的」—— 客户发过订单卡片后，
+        剩下的往往正是别人的单，补全进去就会发错单。只有能证明这笔是**这个客户**的
+        （本会话里出现过该订单号，或他刚下单成功的系统消息）才采用。
         """
         try:
             from core.order_lookup import pick_unique_pending_ship_order
-            from database import db_manager
-            from database.models import Order
 
-            known_sns = set()
-            with db_manager.session_scope() as session:
-                rows = session.query(Order.order_sn).filter(
-                    Order.shop_id == str(shop_id), Order.order_sn.isnot(None)
-                ).all()
-                known_sns = {str(r[0]) for r in rows if r and r[0]}
+            order = pick_unique_pending_ship_order(shop_id, user_id, goods_id=goods_id)
+            if not order:
+                return None
 
-            order = pick_unique_pending_ship_order(
-                shop_id, user_id, goods_id=goods_id, exclude_order_sns=known_sns
-            )
-            if order:
+            order_sn = str(order.get("order_sn") or "")
+            if order_sn and order_sn in self._owned_order_sns(shop_id, from_uid):
                 self.logger.info(
-                    f"[订单查询] 客户 {from_uid} 参考待发货订单 order_sn={order.get('order_sn')} "
-                    f"goods_id={order.get('goods_id')}"
-                )
-            return order
+                    f"[订单查询] 客户 {from_uid} 参考待发货订单 order_sn={order_sn} "
+                    f"goods_id={order.get('goods_id')} 依据=本会话订单记录")
+                return order
+            if self._placed_order_recently(shop_id, from_uid):
+                self.logger.info(
+                    f"[订单查询] 客户 {from_uid} 参考待发货订单 order_sn={order_sn} "
+                    f"goods_id={order.get('goods_id')} 依据=刚下单系统消息")
+                order = dict(order, assumed=True)
+                return order
+
+            self.logger.info(
+                f"[订单查询] 店里有唯一待发货单 {order_sn}，但无法证明是本会话客户的，不采用 "
+                f"from_uid={from_uid}")
+            return None
         except Exception as e:
             self.logger.warning(f"[订单查询] 查询待发货订单失败 from_uid={from_uid}: {e}")
             return None

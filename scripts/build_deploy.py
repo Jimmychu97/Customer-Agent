@@ -29,6 +29,9 @@ SOURCE_DIRS = ["Agent", "bridge", "Channel", "core", "database", "Message", "ui"
 ROOT_FILES = [
     "app.py", "config.py", "pyproject.toml", "uv.lock", "uv.toml",
     ".python-version", "README.md", "启动.bat", "一键更新到运行目录.bat", ".gitignore",
+    # 稳定版：崩溃自愈与现场取证
+    "守护运行.bat", "看状态.bat", "安装开机自启.bat", "卸载开机自启.bat",
+    "README_稳定版说明.md",
 ]
 
 # 服务器上仍用得着的脚本（自测脚本默认不带）
@@ -37,6 +40,8 @@ SCRIPT_FILES = [
     "capture_mms_api.py", "check_order_api.py", "check_goods_config.py",
     "build_exe.py", "build_win_exe.py",
     "agent_customer.spec", "version_info.txt", "README.md",
+    # 稳定版回归自检（不连平台、不开浏览器，可随时在服务器上跑）
+    "test_stability_fix.py",
 ]
 
 # 永远不要进包的东西（自检用）

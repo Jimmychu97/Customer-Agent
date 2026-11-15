@@ -13,6 +13,15 @@ import json
 
 
 class ReportMixin:
+    async def _notify_query_pending(self, shop_id: str, user_id: str, from_uid: str,
+                                    sn: str = "", order_sn: str = "") -> None:
+        """在调用验机接口前立即反馈，避免客户在长查询期间误以为消息丢失。"""
+        text = "⏳ 正在查询，请稍等。"
+        await self._send(shop_id, user_id, from_uid, text)
+        self._record_message(f"pinduoduo{from_uid}", "assistant", text)
+        self.logger.info(
+            f"[查询] 已通知客户正在查询 sn={sn!r} order_sn={order_sn!r}")
+
     async def _query_report_only(self, sn: str, goods_id, spec: str, shop_id: str,
                                  user_id: str, from_uid: str,
                                  order_id: Optional[int]) -> Tuple[Optional[str], str]:
@@ -32,7 +41,7 @@ class ReportMixin:
         goods_text = str(goods_id or "")
         success_text = (
             f"✅ 已收到序列号/IMEI：{sn}\n"
-            f"报告已发出；如需发货，把拼多多订单号发我"
+            f"报告已发出；如需发货，把【订单卡片】发我"
             f"（点击聊天框右下角「+」→ 选择「订单」→ 发送订单卡片）"
         )
 
@@ -48,18 +57,20 @@ class ReportMixin:
                   "我按订单核对后马上帮您查～"
             ), _SHIP_ERROR
 
-        # 序列号/IMEI 必须客户确认后才查验机
-        if self._serial_needs_confirm(shop_id, from_uid, sn):
+        query_key = self._query_type_key(goods_id, spec_text, cfg)
+        if self._serial_needs_confirm(shop_id, from_uid, sn, query_key):
             await self._ask_serial_confirm(
                 sn, goods_id, spec_text, order_id, "", shop_id, user_id, from_uid)
             return None, _SHIP_SUCCESS
 
-        # 刚发过这份报告就别再查一遍（重复推消息不重复烧接口、不重复刷屏）
-        if self._report_recently_sent(shop_id, from_uid, sn):
-            self.logger.info(f"[发货] 报告刚发过，跳过重复查询 sn={sn}")
+        # 同一设备可分别查询激活锁和全面验机；仅拦截同一查询项目的重复推送。
+        if self._report_recently_sent(shop_id, from_uid, sn, query_key):
+            self.logger.info(
+                f"[发货] 同一查询项目的报告刚发过，跳过重复查询 sn={sn} query_key={query_key!r}")
             await self._send(shop_id, user_id, from_uid, _REPORT_ALREADY_SENT_TEXT)
             return None, _SHIP_SUCCESS
 
+        await self._notify_query_pending(shop_id, user_id, from_uid, sn)
         try:
             if device_type == "apple" and zhenxin_sid:
                 from Channel.pinduoduo.utils.API.gsxunlocking_api import query_gsxunlocking
@@ -143,7 +154,8 @@ class ReportMixin:
 
             # 1. 发送验机报告
             await self._send(shop_id, user_id, from_uid, report_text)
-            self._mark_report_sent(shop_id, from_uid, serial)
+            self._mark_report_sent(
+                shop_id, from_uid, serial, self._query_type_key(goods_id, spec, query_cfg))
 
             # 2. LLM 分析（复用 GSX 分析逻辑）
             analysis = await self._llm_analyze_gsx(report_text, session_id)
@@ -190,7 +202,8 @@ class ReportMixin:
 
             # 1. 发送验机报告原文
             await self._send(shop_id, user_id, from_uid, report_text)
-            self._mark_report_sent(shop_id, from_uid, serial)
+            self._mark_report_sent(
+                shop_id, from_uid, serial, self._query_type_key(goods_id, spec, query_cfg))
 
             # 2. LLM 分析
             analysis = await self._llm_analyze_lingsu(report_text, session_id)
@@ -252,7 +265,8 @@ class ReportMixin:
 
             # 1. 发送 GSX 原始报告
             await self._send(shop_id, user_id, from_uid, gsx_text)
-            self._mark_report_sent(shop_id, from_uid, serial)
+            self._mark_report_sent(
+                shop_id, from_uid, serial, self._query_type_key(goods_id, spec, query_cfg))
 
             # 2. 复用 CustomerAgent LLM 客户端生成分析，结果写入会话历史
             analysis = await self._llm_analyze_gsx(gsx_text, session_id)

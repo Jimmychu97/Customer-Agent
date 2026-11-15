@@ -33,6 +33,7 @@ except Exception:
     pass
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("AGENT_SERIAL_FIRST", "0")  # 这些用例回归「老流程」；新流程见 test_serial_first_flow.py
 
 tempfile.tempdir = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "temp")
@@ -65,6 +66,10 @@ GOODS_KB_ONLY = 1005  # 只在商品知识库里、SKU 没同步（线上 976314
 META = {"shop_id": SHOP_ID, "user_id": USER_ID, "from_uid": CUST_UID}
 
 EMPTY_CFG = {"server_id": None, "zhenxin_server_id": None, "device_type": None}
+
+# main() 会用 stub 覆盖这两个模块函数；这里留一份真的给「真翻页」场景用
+REAL_SUMMARY = order_lookup.pending_orders_summary
+REAL_DETAIL = order_lookup.get_order_detail
 
 # 商品 -> 规格 -> 验机编码（测试替身；真实链路读 goods_commit）
 VERIFY_CFG = {
@@ -354,6 +359,8 @@ async def scenario_spec_unknown(h, db):
           "确认" in "".join(h.sent), h.sent)
     check("C9 单规格无规格：确认前不发货", h.ship_calls == [], h.ship_calls)
     h.sent.clear()
+    h.detail = {"goods_id": GOODS_SINGLE, "spec": "唯一套餐", "goods_name": "测试商品",
+                "pending_shipment": True, "order_status_str": "待发货"}
     await h.send_text("确认")
     check("C9 单规格无规格：确认后发货 1 次", h.ship_calls == [ORDER_SN], h.ship_calls)
     check("C9 单规格无规格：报告用兜底规格的编码查询",
@@ -369,10 +376,111 @@ async def scenario_spec_unknown(h, db):
     await h.send_text(SERIAL, spec="运营商+黑白名单")
     check("C10 补了套餐：请客户确认", "确认" in "".join(h.sent), h.sent)
     h.sent.clear()
+    h.detail = {"goods_id": GOODS_MULTI, "spec": "运营商+黑白名单", "goods_name": "测试商品",
+                "pending_shipment": True, "order_status_str": "待发货"}
     await h.send_text("确认")
     check("C10 补了套餐：发货 1 次", h.ship_calls == [ORDER_SN], h.ship_calls)
     check("C10 补了套餐：报告用该套餐的编码查询（apple→真心 1012）",
           any(str(c.get("zhenxin")) == "1012" for c in h.report_calls), h.report_calls)
+
+
+async def scenario_order_on_last_page(h, db):
+    """C11 线上 2026-11-03 00:08 原样复现：客户发序列号 + 订单卡片，
+    订单列表按时间升序、新单在**末页** —— 必须翻到末页才拿得到 spec。
+
+    修之前：只查第 1 页 → 待发货 0 笔 → spec 空 → 被「规格未核对清楚」拦下，
+    客户既等不到发货也等不到报告。
+    """
+    print("C11 新单只在订单列表末页：仍要拿到 spec，确认后发货并出报告")
+    import Channel.pinduoduo.utils.API.order_api as oa
+
+    order_sn = ORDER_SN
+    goods_id = str(GOODS_MULTI)
+    spec_bought = "运营商+黑白名单"
+    # 单量必须**超过一页**（扫描页 50 / 详情页 10）：线上第 1 页 50 笔全是老单，
+    # 当天的单被挤到末页，这才是「待发货 0 笔」的真正成因。
+    orders = [{"order_sn": "261004-000000000%05d" % i, "goods_id": goods_id,
+               "spec": spec_bought, "goods_name": "苹果gsx验机",
+               "shipping_status": 2, "pay_status": 2, "order_status_str": "已收货",
+               "order_time": 1785000000 + i} for i in range(120)]
+    orders += [{"order_sn": "261103-000000000000001", "goods_id": goods_id,
+                "spec": spec_bought, "goods_name": "苹果gsx验机",
+                "shipping_status": 0, "pay_status": 2, "order_status_str": "待发货",
+                "order_time": 1793179200},
+               {"order_sn": order_sn, "goods_id": goods_id,
+                "spec": spec_bought, "goods_name": "苹果gsx验机",
+                "shipping_status": 0, "pay_status": 2, "order_status_str": "待发货",
+                "order_time": 1793179300}]
+
+    class PagedAPI(oa.MmsOrderAPI):
+        """真分页的订单列表替身（不联网）"""
+
+        def __init__(self, *a, **k):
+            from utils.logger_loguru import get_logger
+
+            self.logger = get_logger("TestPagedOrderApi")
+            self.account_name = USER_ID
+            self.proxy = None
+            self.cookies = {}
+            self.max_retries = 1
+            self.retry_delay = 0.0
+            self.retry_backoff = 1.0
+            self.channel_name = "pinduoduo"
+            self.shop_id = SHOP_ID
+            self.user_id = USER_ID
+
+        def post(self, url, json_data=None, headers=None):
+            if url != self.ORDER_LIST_URL:
+                return {"success": True, "result": {"totalNo": 0, "mergeShippingMap": {}}}
+            num = int((json_data or {}).get("pageNumber") or 1)
+            size = int((json_data or {}).get("pageSize") or 10)
+            return {"success": True, "result": {
+                "totalItemNum": len(orders),
+                "pageItems": orders[(num - 1) * size: num * size],
+            }}
+
+        def _ensure_anti_content(self, force=False):
+            return None
+
+        def _warm_anti_content(self):
+            return None
+
+    orig_api = oa.MmsOrderAPI
+    orig_summary = order_lookup.pending_orders_summary
+    orig_detail = order_lookup.get_order_detail
+    oa.MmsOrderAPI = PagedAPI
+    # 待发货判定 / 订单详情都走真代码路径（真翻页），只把"对客发送"挡在本地
+    order_lookup.pending_orders_summary = REAL_SUMMARY
+    order_lookup.get_order_detail = REAL_DETAIL
+    order_lookup._cache.clear()
+    order_lookup._detail_cache.clear()
+    order_lookup._detail_fail.clear()
+    order_lookup._cooldown_until.clear()
+    order_lookup._last_call_ts.clear()
+    try:
+        h.reset()
+        set_mode(db, 1, GOODS_MULTI)
+        h.claim_goods, h.claim_spec = GOODS_MULTI, ""
+        h.sent.clear()
+        await h.send_text(SERIAL)
+        joined = "".join(h.sent)
+        check("C11 拿到末页的规格：不再被拦「先不发货」",
+              "还没核对清楚" not in joined, h.sent)
+        check("C11 确认信息里带出客户买的套餐",
+              spec_bought in joined and "确认" in joined, h.sent)
+        check("C11 确认前不发货", h.ship_calls == [], h.ship_calls)
+
+        h.sent.clear()
+        await h.send_text("确认")
+        check("C11 确认后发货 1 次", h.ship_calls == [order_sn], h.ship_calls)
+        check("C11 报告用该套餐的编码查（苹果→真心 1012）",
+              any(str(c.get("zhenxin")) == "1012" for c in h.report_calls),
+              h.report_calls)
+        check("C11 给客户回了消息", bool(h.sent), h.sent)
+    finally:
+        oa.MmsOrderAPI = orig_api
+        order_lookup.pending_orders_summary = orig_summary
+        order_lookup.get_order_detail = orig_detail
 
 
 async def main():
@@ -394,6 +502,7 @@ async def main():
         await scenario_pending_survives(h, db)
         await scenario_report_missing(h, db)
         await scenario_spec_unknown(h, db)
+        await scenario_order_on_last_page(h, db)
     finally:
         order_lookup.get_order_detail = orig_detail
         order_lookup.pending_orders_summary = orig_summary

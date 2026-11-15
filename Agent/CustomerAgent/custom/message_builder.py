@@ -251,11 +251,18 @@ class MessageBuilder:
                 # 客户待发货订单：让 AI 自己知道这单是什么，别让客户发订单卡片/抄订单号
                 order_hint = str(dependencies.get("pending_order_hint") or "").strip()
                 if order_hint:
-                    session_info += (
-                        f"\n\n【客户待发货订单】{order_hint}。"
-                        "客户问订单/发货/什么时候发时，直接用这条回答并请他发序列号/IMEI；"
-                        "严禁再让他发订单卡片或抄订单号。"
-                    )
+                    has_known_serial = "客户序列号" in order_hint
+                    session_info += f"\n\n【客户待发货订单】{order_hint}。"
+                    if has_known_serial:
+                        session_info += (
+                            "系统已经记录客户提供的序列号/IMEI，严禁再次索要序列号/IMEI。"
+                            "客户询问订单或发货进度时，直接基于这条信息回答并继续当前流程。"
+                        )
+                    else:
+                        session_info += (
+                            "客户问订单/发货/什么时候发时，直接用这条回答并请他发序列号/IMEI；"
+                            "严禁再让他发订单卡片或抄订单号。"
+                        )
                 elif ship_mode or unknown_mode:
                     session_info += (
                         "\n\n【客户待发货订单】后台暂时没查到（可能刚下单）。"

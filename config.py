@@ -5,6 +5,7 @@
 支持配置验证
 """
 import json
+import sys
 import threading
 from enum import Enum
 from pathlib import Path
@@ -221,7 +222,19 @@ class Config:
             config_path: 配置文件路径
             auto_create: 是否自动创建默认配置文件
         """
-        self.config_path = Path(config_path)
+        # 配置文件始终跟随当前源码目录，避免从其他工作目录启动时误读/新建
+        # 一份空的 config.json。启动脚本通常会切换 CWD，但 IDE、计划任务和
+        # PyInstaller 启动时不一定如此。
+        config_path = Path(config_path)
+        config_root = (
+            Path(sys.executable).resolve().parent
+            if getattr(sys, "frozen", False)
+            else Path(__file__).resolve().parent
+        )
+        self.config_path = (
+            config_path if config_path.is_absolute()
+            else config_root / config_path
+        )
         self.auto_create = auto_create
 
         # 线程安全锁

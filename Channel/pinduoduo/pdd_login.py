@@ -150,10 +150,24 @@ class PDDLogin():
     async def login(self, headless=False, proxy: str = None):
         """使用账号密码登录
 
+        整段浏览器操作走 BrowserGate：同一 `user_data/<账号>` 串行，
+        且全进程同时在开的浏览器数受 `PW_MAX_CONCURRENCY` 限制。
+        线上「三个账号同一毫秒触发重登」正是靠这里串起来的。
+
         Args:
             headless: 是否使用无头模式
             proxy: 代理地址，格式 http://user:pass@ip:port（可选）
         """
+        from Channel.pinduoduo import browser_gate
+
+        try:
+            async with browser_gate.locked_async(self.name, what="登录"):
+                return await self._login_inner(headless=headless, proxy=proxy)
+        except browser_gate.BrowserGateTimeout as e:
+            self.logger.error(f"[登录] 放弃本次登录: {e}")
+            return False
+
+    async def _login_inner(self, headless=False, proxy: str = None):
         playwright = None
         context = None
         page = None
@@ -288,12 +302,25 @@ class PDDLogin():
     async def refresh_cookies(self, proxy: str = None):
         """重新获取cookies，使用已保存的用户数据，无需再次登录
 
+        与 `login()` 共用同一把浏览器闸门：健康检查循环、会话心跳、
+        HTTP 401 重登三条链路不会再同时打开同一个登录目录。
+
         Args:
             proxy: 代理地址，格式 http://user:pass@ip:port（可选）
 
         Returns:
             str: cookies的JSON字符串，如果失败返回False
         """
+        from Channel.pinduoduo import browser_gate
+
+        try:
+            async with browser_gate.locked_async(self.name, what="刷新cookies"):
+                return await self._refresh_cookies_inner(proxy=proxy)
+        except browser_gate.BrowserGateTimeout as e:
+            self.logger.warning(f"[刷新cookies] 放弃本次刷新: {e}")
+            return False
+
+    async def _refresh_cookies_inner(self, proxy: str = None):
         playwright = None
         context = None
         try:
@@ -361,8 +388,13 @@ class PDDLogin():
             self.logger.error(f"刷新cookies失败: {str(e)}")
             return False
         finally:
+            # 关闭失败不能盖掉返回值/盖掉真正的异常：闸门还等着这里放开，
+            # 一旦抛出去，调用方拿到的是「关闭异常」而不是「未登录」。
             if context:
-                await context.close()
+                try:
+                    await context.close()
+                except Exception as e:
+                    self.logger.debug(f"关闭浏览器上下文失败（忽略）: {e}")
             if playwright:
                 try:
                     await playwright.stop()

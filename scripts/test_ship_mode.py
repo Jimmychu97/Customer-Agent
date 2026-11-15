@@ -32,6 +32,7 @@ except Exception:
     pass
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("AGENT_SERIAL_FIRST", "0")  # 这些用例回归「老流程」；新流程见 test_serial_first_flow.py
 
 # 自测的临时数据库统一放到 temp/ 下，免得在项目根堆一堆 ship_guard_xxx 目录
 tempfile.tempdir = os.path.join(

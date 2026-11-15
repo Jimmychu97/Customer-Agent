@@ -145,10 +145,10 @@ class FlowsMixin:
         if not order_sn or not all([shop_id, user_id, from_uid]):
             self.logger.info(f"[发货] 订单信息无法处理，放行 order_sn={order_sn!r} from_uid={from_uid}")
             return False
+        _msg_id = ""
         try:
             from .handler import _mark_handled, _recently_handled
 
-            _msg_id = ""
             try:
                 _msg_id = str(getattr(context.kwargs, "msg_id", "") or "")
             except Exception:
@@ -209,12 +209,15 @@ class FlowsMixin:
             # 也要把已记录的序列号复制到本订单行，再按本订单的套餐查询。
             existing_sn = (pending_sn or row.get("sn_imei") or "").strip()
             if not existing_sn:
-                known = self._known_serial(shop_id, from_uid)
+                # 只认「本订单自己的」或「客户刚发来、还没绑单的」序列号。
+                # 不能退化成「该客户最近用过的序列号」：那是别的订单查过的旧机器，
+                # 会被当成这台新机器再查一次（2026-11-09 09:24 线上事故）。
+                known = self._known_serial(shop_id, from_uid, order_sn)
                 if known:
                     self._attach_serial(pending_id, known)
                     existing_sn = known
                     self.logger.info(
-                        f"[订单] 订单卡复用客户已记录序列号 order_sn={order_sn} "
+                        f"[订单] 订单卡复用本单已记录序列号 order_sn={order_sn} "
                         f"sn={known!r} query_key={query_key!r}")
 
             # 订单和序列号齐全后立即按本订单套餐查询；待发货状态只在真正发货前校验。
@@ -232,7 +235,7 @@ class FlowsMixin:
                     f"sn={existing_sn!r} mode={effective_mode} has_query_config={has_query_config}")
                 return await self._handle_serial_then_ship(
                     existing_sn, order_sn, goods_id, spec, goods_name,
-                    shop_id, user_id, from_uid, session_id)
+                    shop_id, user_id, from_uid, session_id, msg_id=_msg_id)
 
             # 已经拿到序列号时，任何后续分支都不能再次使用 _SHIP_SERIAL_GUIDE。
             # 卡券商品应改要卡券；模式暂时未知时只提示正在核对，避免客户重复发送序列号。

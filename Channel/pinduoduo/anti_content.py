@@ -160,7 +160,7 @@ def ensure_background(username: Any, proxy: Optional[str] = None,
 
 
 def capture(username: str, proxy: Optional[str] = None,
-            timeout: float = 25.0) -> Optional[str]:
+            timeout: float = 12.0) -> Optional[str]:
     """打开已登录的持久化浏览器，抄下页面请求里的 anti-content
 
     Returns:
@@ -171,6 +171,7 @@ def capture(username: str, proxy: Optional[str] = None,
         return None
     try:
         # 导入即完成 PLAYWRIGHT_BROWSERS_PATH / 临时目录的准备，且复用它的代理解析
+        from Channel.pinduoduo import browser_gate
         from Channel.pinduoduo import pdd_login as _pdd_login
         from playwright.sync_api import sync_playwright
         from utils.path_utils import get_app_dir
@@ -212,7 +213,10 @@ def capture(username: str, proxy: Optional[str] = None,
         if proxy:
             launch_kwargs["proxy"] = _pdd_login._parse_proxy_for_playwright(proxy)
 
-        with sync_playwright() as playwright:
+        # 系统临时目录在受限令牌/沙箱下不可写，Playwright 驱动 mkdtemp 会直接
+        # EPERM（线上 14:30~14:56 每次取签名都挂在这），必须借登录模块那套可写临时目录。
+        with browser_gate.locked(key, what="取签名"), \
+                _pdd_login._PwTempEnv(), sync_playwright() as playwright:
             context = playwright.chromium.launch_persistent_context(str(user_dir), **launch_kwargs)
             try:
                 page = context.pages[0] if context.pages else context.new_page()

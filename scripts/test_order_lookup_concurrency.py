@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """订单查询并发/限流自测（离线，不联网）
 
 覆盖：
@@ -67,6 +67,15 @@ class FakeAPI:
         if FakeAPI.delay:
             time.sleep(FakeAPI.delay)
         return FakeAPI.results.get(self.shop_id, {"success": True, "orders": [], "error_msg": ""})
+
+    def list_orders_paged(self, **kwargs):
+        """待发货扫描走这个（真实现会翻到末页拿最新的单），替身只回一页"""
+        res = self.list_orders(**kwargs)
+        if res.get("success") is False:
+            return {"success": False, "orders": [], "pages": [], "partial": False,
+                    "error_msg": res.get("error_msg", "")}
+        return {"success": True, "orders": res.get("orders") or [], "pages": [1],
+                "partial": False, "error_msg": ""}
 
     def list_pending_shipment_orders(self, **kwargs):
         res = FakeAPI.results.get(self.shop_id, {})
@@ -180,7 +189,7 @@ def main_sync():
                                   "error_msg": "40002 操作太过频繁，请稍后再试！"}})
         browser_calls = []
 
-        def _fake_browser(account):
+        def _fake_browser(account, order_sn=None):
             browser_calls.append(account)
             return [{"order_sn": "261031-629040760451626", "goods_id": "1",
                      "spec": "特惠激活锁", "goods_name": "测试商品", "pending_shipment": True}]
@@ -198,7 +207,7 @@ def main_sync():
 
             print("C8 浏览器兜底也失败时判为查不到（不谎称没有单）")
             ol.clear_cache()
-            ol._fetch_orders_via_browser = lambda account: []
+            ol._fetch_orders_via_browser = lambda account, order_sn=None: []
             summary = ol.pending_orders_summary("SHOP_F", "ACC1")
             check("C8 判为 unavailable", summary.get("status") == "unavailable", summary)
         finally:
@@ -212,7 +221,7 @@ def main_sync():
                                   "error_msg": "40002 操作太过频繁，请稍后再试！"}})
         browser2 = []
 
-        def _fake_browser2(account):
+        def _fake_browser2(account, order_sn=None):
             browser2.append(account)
             return [{"order_sn": "261031-629040760451626", "goods_id": "1",
                      "spec": "特惠激活锁", "goods_name": "测试商品", "pending_shipment": True}]
@@ -235,6 +244,37 @@ def main_sync():
                   ol._cache_ttl.get("SHOP_G") == ol._BROWSER_CACHE_TTL, ol._cache_ttl)
         finally:
             ol._fetch_orders_via_browser = orig_browser2
+            os.environ["ORDER_BROWSER_FALLBACK"] = "0"
+
+        print("C10 按订单号查详情被风控时，浏览器兜底补回状态 + spec（发货要用）")
+        ol.clear_cache()
+        os.environ["ORDER_BROWSER_FALLBACK"] = "1"
+        FakeAPI.reset({"SHOP_H": {"success": False,
+                                  "error_msg": "40002 操作太过频繁，请稍后再试！"}})
+
+        def _fake_browser3(account, order_sn=None):
+            return [{"order_sn": "261103-498209984820353", "goods_id": "969745075865",
+                     "spec": "全面验机+人工分析", "goods_name": "苹果gsx验机",
+                     "shipping_status": 0, "pay_status": 2, "pending_shipment": True}]
+
+        orig_browser3 = ol._fetch_orders_via_browser
+        ol._fetch_orders_via_browser = _fake_browser3
+        try:
+            detail = ol.get_order_detail("SHOP_H", "ACC1", "261103-498209984820353")
+            check("C10 风控时详情由浏览器补回", bool(detail), detail)
+            check("C10 带出待发货判定", (detail or {}).get("pending_shipment") is True, detail)
+            check("C10 带出 spec（报告要用）",
+                  (detail or {}).get("spec") == "全面验机+人工分析", detail)
+
+            ol._fetch_orders_via_browser = lambda account, order_sn=None: []
+            with ol._lock:                      # 清掉负缓存，换账号再查一次
+                ol._detail_fail.pop("261103-498209984820353", None)
+                ol._detail_cache.pop("261103-498209984820353", None)
+                ol._browser_ts.pop("SHOP_H", None)
+            miss = ol.get_order_detail("SHOP_H", "ACC2", "261103-498209984820353")
+            check("C10 浏览器也没有时返回 None（= 无法核对，不下结论）", miss is None, miss)
+        finally:
+            ol._fetch_orders_via_browser = orig_browser3
             os.environ["ORDER_BROWSER_FALLBACK"] = "0"
     finally:
         order_api.MmsOrderAPI = orig

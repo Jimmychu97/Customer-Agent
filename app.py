@@ -22,6 +22,16 @@ import sys
 import ctypes
 import os
 from pathlib import Path
+
+# ============================================================================
+# 崩溃取证必须最先装：faulthandler 要在 Qt / 网络库 / 业务模块之前挂上，
+# 否则「进程突然没了」依然只会留下一行戛然而止的 app.log（详见 utils/crash_guard.py）。
+# 这一步失败也不阻断启动，只是少一层取证。
+# ============================================================================
+from utils.crash_guard import install as _install_crash_guard
+
+_install_crash_guard()
+
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QApplication
 
@@ -76,10 +86,16 @@ def _auto_start_all_accounts() -> None:
         accounts = db_manager.get_all_accounts_with_details() or []
         eligible = [
             acc for acc in accounts
-            if acc.get("status") == 1 and not auto_reply_manager.is_running(acc)
+            if str(acc.get("status", "")).strip() == "1" and not auto_reply_manager.is_running(acc)
         ]
         if not eligible:
-            logger.info("启动自动回复：没有需要启动的账号（未登录或已在运行）")
+            running = [acc.get("username") for acc in accounts
+                       if auto_reply_manager.is_running(acc)]
+            offline = [acc.get("username") for acc in accounts
+                       if str(acc.get("status", "")).strip() != "1"]
+            logger.info(
+                f"启动自动回复：没有新任务 total={len(accounts)} "
+                f"running={running} not_online={offline}")
             return
 
         started = []
@@ -141,13 +157,31 @@ def main():
     logger.info("应用程序启动...")
     _log_runtime_identity(logger)
 
+    # 起点资源快照：和看门狗每 N 分钟那条对齐，才能算出跑这么久涨了多少
+    try:
+        from utils.crash_guard import snapshot
+
+        _snap = snapshot()
+        logger.info(
+            f"启动资源快照: 线程={_snap['threads']} RSS={_snap['rss_mb']}MB "
+            f"句柄={_snap['handles']} pid={_snap['pid']}")
+    except Exception as _e:
+        logger.debug(f"资源快照失败（忽略）: {_e}")
+
     # Qt 槽函数里的异常只打到 stderr，GUI 没有控制台就等于「点了没反应」。
     # 统一兜底：写日志（带堆栈）+ 弹窗，避免任何一次点击静默失败。
+    # 注意顺序：先交给 crash_guard 装的钩子（落盘 app.log），再弹窗。
+    # 反过来的话，一旦弹窗卡住，异常就永远写不进日志。
+    _prev_excepthook = sys.excepthook
+
     def _excepthook(exc_type, exc_value, exc_tb):
         # Ctrl+C 停止程序不算异常，别在日志里刷一屏 Traceback
         if issubclass(exc_type, KeyboardInterrupt):
             return
-        logger.opt(exception=(exc_type, exc_value, exc_tb)).error("未捕获异常（界面操作）")
+        try:
+            _prev_excepthook(exc_type, exc_value, exc_tb)
+        except Exception:
+            logger.opt(exception=(exc_type, exc_value, exc_tb)).error("未捕获异常（界面操作）")
         try:
             from PyQt6.QtWidgets import QMessageBox
 

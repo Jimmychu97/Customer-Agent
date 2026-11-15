@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 import hashlib, sys, os
 os.environ['PYTHONIOENCODING'] = 'utf-8'
 
@@ -21,7 +21,7 @@ print("expected :", expected)
 print("match    :", computed == expected)
 print()
 
-sys.path.insert(0, r'c:\Works\Customer-Agent')
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from Channel.pinduoduo.utils.API.gsx_api import query_gsx
 
 result = query_gsx(code='VQ627F3QQH', key='10127')

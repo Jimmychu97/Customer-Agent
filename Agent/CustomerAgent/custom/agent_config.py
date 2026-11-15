@@ -5,6 +5,7 @@ Agent 配置模块
 """
 from typing import List, Optional
 from dataclasses import dataclass, field
+import os
 
 from config import get_config
 from utils.logger_loguru import get_logger
@@ -36,10 +37,14 @@ class AgentConfig:
     max_loops: int = DEFAULT_MAX_LOOPS
     temperature: float = DEFAULT_TEMPERATURE
 
-    # LLM 配置（文本对话）
+    # LLM 配置（文本对话）。环境变量用于部署环境，避免把密钥写入源码配置。
     model_name: str = field(default_factory=lambda: get_config("llm.model_name", "gpt-3.5-turbo"))
-    api_key: str = field(default_factory=lambda: get_config("llm.api_key", ""))
-    api_base: str = field(default_factory=lambda: get_config("llm.api_base", ""))
+    api_key: str = field(default_factory=lambda: (
+        get_config("llm.api_key", "") or os.environ.get("CUSTOMER_AGENT_LLM_API_KEY", "")
+    ).strip())
+    api_base: str = field(default_factory=lambda: (
+        get_config("llm.api_base", "") or os.environ.get("CUSTOMER_AGENT_LLM_API_BASE", "")
+    ).strip())
 
     # 视觉LLM 配置（图片识别）
     vision_model_name: str = field(default_factory=lambda: get_config("vision_llm.model_name", ""))

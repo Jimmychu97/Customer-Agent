@@ -90,12 +90,22 @@ def check_cookies_valid(
 
 
 class ReloginGuard:
-    """按账户的并发重登互斥锁 + 冷却期，防止多个请求同时触发重登"""
+    """按账户的并发重登互斥锁 + 冷却期，防止多个请求同时触发重登
+
+    失败也要进冷却：线上 2026-11-02~11-13 一共出现 258 次
+    `cookies刷新失败`，几乎都是「失败 → 立刻再刷 → 再失败」刷出来的。
+    浏览器登录态真失效时，重刷是刷不活的，只会把风控和 CPU 一起打满。
+    所以失败按次数指数退避（60s → 120s → … → 上限 30 分钟）。
+    """
+
+    MAX_FAIL_BACKOFF = 1800.0
 
     def __init__(self, cooldown_seconds: float = 60.0):
         self._lock = threading.Lock()
         self._account_locks: Dict[str, threading.Lock] = {}
         self._last_relogin: Dict[str, float] = {}
+        self._fail_until: Dict[str, float] = {}
+        self._fail_count: Dict[str, int] = {}
         self._cooldown = cooldown_seconds
 
     @staticmethod
@@ -106,14 +116,19 @@ class ReloginGuard:
         """
         尝试获取重登权。
 
-        若其他线程正在重登，或冷却期内刚完成重登，返回 False。
+        若其他线程正在重登，或冷却期内刚完成/刚失败重登，返回 False。
         否则获取锁并返回 True。
         """
         key = self._make_key(channel_name, shop_id, user_id)
 
         with self._lock:
+            now = time.time()
             last_time = self._last_relogin.get(key, 0)
-            if time.time() - last_time < self._cooldown:
+            if now - last_time < self._cooldown:
+                return False
+
+            blocked_until = self._fail_until.get(key, 0)
+            if now < blocked_until:
                 return False
 
             if key not in self._account_locks:
@@ -123,7 +138,7 @@ class ReloginGuard:
         return acct_lock.acquire(blocking=False)
 
     def release(self, channel_name: str, shop_id: str, user_id: str, success: bool = False):
-        """释放锁，成功时记录时间戳用于冷却期"""
+        """释放锁；成功记时间戳，失败按次数指数退避"""
         key = self._make_key(channel_name, shop_id, user_id)
 
         with self._lock:
@@ -135,9 +150,24 @@ class ReloginGuard:
             except RuntimeError:
                 pass
 
-        if success:
-            with self._lock:
+        with self._lock:
+            if success:
                 self._last_relogin[key] = time.time()
+                self._fail_count.pop(key, None)
+                self._fail_until.pop(key, None)
+            else:
+                count = self._fail_count.get(key, 0) + 1
+                self._fail_count[key] = count
+                backoff = min(self._cooldown * (2 ** (count - 1)), self.MAX_FAIL_BACKOFF)
+                self._fail_until[key] = time.time() + backoff
+
+    def remaining_block(self, channel_name: str, shop_id: str, user_id: str) -> float:
+        """还要等多久才能再次重登（排查用）"""
+        key = self._make_key(channel_name, shop_id, user_id)
+        with self._lock:
+            now = time.time()
+            return max(0.0, self._fail_until.get(key, 0) - now,
+                       self._cooldown - (now - self._last_relogin.get(key, 0)))
 
 
 # 模块级单例
@@ -173,7 +203,7 @@ def perform_relogin(
         try:
             refresh_result = run_async_in_thread(
                 pdd_login_module.refresh_pdd_cookies(username, password, proxy=proxy),
-                timeout=60.0,
+                timeout=240.0,
             )
             if refresh_result and isinstance(refresh_result, dict):
                 new_cookies = refresh_result.get('cookies')
@@ -195,7 +225,7 @@ def perform_relogin(
         try:
             login_result = run_async_in_thread(
                 pdd_login_module.login_pdd(username, password, headless_fallback, proxy=proxy),
-                timeout=60.0,
+                timeout=240.0,
             )
             if login_result and isinstance(login_result, dict):
                 new_cookies = login_result.get('cookies')

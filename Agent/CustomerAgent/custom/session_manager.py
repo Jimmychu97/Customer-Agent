@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import json
+import threading
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Literal
@@ -380,3 +381,53 @@ class SessionManager:
             return False
         finally:
             session.close()
+
+
+# ==============================================================================
+# 进程内复用：同一个 db_path 只建一个 Engine
+# ==============================================================================
+
+_factory_lock = threading.Lock()
+_instances: Dict[tuple, "SessionManager"] = {}
+
+
+def get_session_manager(
+    db_path: str,
+    token_window: int = 131072,
+    compress_ratio: float = 0.7,
+    retain_count: int = 5,
+    model_name: str = "gpt-4",
+) -> "SessionManager":
+    """按参数缓存 SessionManager（进程内单例）
+
+    为什么必须复用：每回复一条消息就 new 一个 SessionManager，等于 new 一个
+    SQLAlchemy Engine + 连接池 + 分词器，而 Engine 从来没人 dispose。线上
+    11 天里会话历史管理器被建了 4344 次（最长的一次会话里 1149 次），
+    句柄和 RSS 只涨不降 —— 这是"跑几天越来越慢、最后没了"的典型形态。
+
+    SessionManager 的每个方法都是「开 session → 用完 close」，实例本身没有
+    可变状态，所以按参数复用是安全的；Engine 的池也是线程安全的。
+    """
+    key = (str(db_path), int(token_window), float(compress_ratio),
+           int(retain_count), str(model_name))
+    with _factory_lock:
+        inst = _instances.get(key)
+        if inst is None:
+            inst = SessionManager(
+                db_path=db_path,
+                token_window=token_window,
+                compress_ratio=compress_ratio,
+                retain_count=retain_count,
+                model_name=model_name,
+            )
+            _instances[key] = inst
+        return inst
+
+
+def cached_instance_count() -> int:
+    """当前缓存的实例数（自检用）"""
+    with _factory_lock:
+        return len(_instances)
+
+
+__all__ = ["SessionManager", "get_session_manager", "cached_instance_count"]

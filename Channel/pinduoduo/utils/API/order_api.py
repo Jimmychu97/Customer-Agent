@@ -8,6 +8,7 @@
 """
 import os
 import time as _time
+from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional
 
 from ..base_request import BaseRequest
@@ -29,11 +30,16 @@ def _env_int(name: str, default: int) -> int:
 
 # 分页查询上限
 ORDER_PAGE_SIZE_MAX = 100
-# 按订单号查详情：只比「最新前 10 笔」就够（店铺单量小，一页就够用，也不容易被平台拒）。
+# 按订单号查详情：**至少要 2 页**——平台把订单按时间升序返回，第 1 页是最早的单，
+# 客户刚下的单在最后一页（见 list_orders_paged 的说明）。
 # 平台对 pageSize=100 固定回「单页数据量过大或非法」，50 可用，10 最稳。
-DETAIL_MAX_PAGES = _env_int("ORDER_DETAIL_MAX_PAGES", 1)
+DETAIL_MAX_PAGES = _env_int("ORDER_DETAIL_MAX_PAGES", 2)
 DETAIL_PAGE_SIZE = _env_int("ORDER_DETAIL_PAGE_SIZE", 10)
 DETAIL_PAGE_SIZE_FALLBACK = _env_int("ORDER_DETAIL_PAGE_SIZE_FALLBACK", 5)
+# 待发货扫描：订单列表按时间**升序**，最新的单在最后一页，所以「第 1 页探总页数
+# + 末页取最新」两次请求就够（多翻页只会加重 40002 风控）
+ORDER_SCAN_MAX_PAGES = _env_int("ORDER_SCAN_MAX_PAGES", 2)
+ORDER_SCAN_PAGE_SIZE = _env_int("ORDER_SCAN_PAGE_SIZE", 50)
 
 # 单笔发货成功码：orderShipResultList[].shippingResultCode（实测成功值为 100）
 SHIP_RESULT_CODE_SUCCESS = 100
@@ -58,6 +64,22 @@ def _is_page_size_invalid(msg: str = "") -> bool:
     text = str(msg or "")
     return any(hint in text for hint in _PAGE_SIZE_HINTS)
 
+
+def _order_day_range(order_sn: str):
+    """从订单号前缀推出这一单的下单日（261031-xxx = 2026-10-31）
+
+    30 天 2000+ 笔的店铺里，一笔几天前的单既不在第 1 页（最早）也不在末页（最新），
+    按天收窄成 1~2 页才找得到，也不用多打请求。解析不出来就返回 None。
+    """
+    try:
+        prefix = str(order_sn).split("-")[0]
+        if len(prefix) != 6 or not prefix.isdigit():
+            return None
+        day = datetime.strptime(prefix, "%y%m%d")
+        start = int(day.timestamp())
+        return start, int((day + timedelta(days=1)).timestamp())
+    except Exception:
+        return None
 
 class MmsOrderAPI(BaseRequest):
     """拼多多商家后台订单查询与无物流发货，使用商家后台 cookie 鉴权"""
@@ -112,7 +134,16 @@ class MmsOrderAPI(BaseRequest):
             self.logger.debug(f"[anti-content] 后台取签名失败: {e}")
 
     def _post_order_list(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """打一次 recentOrderList；40002 时换一份新签名再打一次"""
+        """打一次 recentOrderList；40002 时只作废签名并催后台重取，**绝不原地阻塞重试**
+
+        线上 2026-11-03 13:20:42→13:21:08 实测：换新签名要开浏览器抄头，26 秒才回来，
+        这段时间消息处理全部卡死，而新签名照样被拒——40002 是按账号的短时风控，不是签名
+        陈旧。原地多打的那一次请求还把风控拖得更久（13:05 一分钟 9 次请求）。
+
+        所以这里只做两件事：作废缓存 + 后台补签名，把「这一轮查不到」交给调用方：
+        core.order_lookup 会熔断本店铺 HTTP（900s）并改走浏览器兜底，
+        浏览器那一侧是页面自己算签名，稳定可用。
+        """
         raw = self.post(self.ORDER_LIST_URL, json_data=payload, headers=self._build_headers())
         if not raw or raw.get("success"):
             return raw
@@ -122,22 +153,12 @@ class MmsOrderAPI(BaseRequest):
             return raw
         from Channel.pinduoduo import anti_content as _anti
 
-        self.logger.info(
-            f"[订单查询] 订单列表返回风控（{code}: {msg}），换新 anti-content 重试一次 "
-            f"账号={self.account_name}")
+        self.logger.warning(
+            f"[订单查询] 订单列表返回风控（{code}: {msg}），作废签名并后台重取，"
+            f"本次不再重试 账号={self.account_name}")
         _anti.invalidate(self.account_name)
-        self._ensure_anti_content(force=True)
-        raw2 = self.post(self.ORDER_LIST_URL, json_data=payload,
-                         headers=self._build_headers())
-        if raw2 and not raw2.get("success"):
-            code2 = raw2.get("errorCode") or raw2.get("error_code")
-            msg2 = raw2.get("errorMsg") or raw2.get("error_msg") or ""
-            if _is_rate_limited(code2, msg2):
-                # 换了新签名还是被拒：把缓存作废，下次重新抓（别把坏签名留 20 分钟）
-                self.logger.warning(
-                    f"[订单查询] 换新签名后仍被风控（{code2}），作废缓存 账号={self.account_name}")
-                _anti.invalidate(self.account_name)
-        return raw2
+        self._warm_anti_content()
+        return raw
 
     def _normalize_order(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """把响应 pageItems 中的原始订单裁剪为业务字典，pending_shipment 由判定规则算出"""
@@ -166,6 +187,81 @@ class MmsOrderAPI(BaseRequest):
                 or ("待发货" in status_str)
             ),
         }
+
+    @staticmethod
+    def _is_ascending(orders: List[Dict[str, Any]]) -> bool:
+        """这一页是不是「越往后越新」
+
+        平台 recentOrderList 按**下单时间升序**返回（sortType=10）：30 天窗口里
+        第 1 页是最早的单，客户刚下的那单在最后一页。线上 2026-11-03 00:08 实证：
+        第 1 页 50 笔的头几笔是 261004 的老单，当天的 261103 单根本不在第 1 页。
+        """
+        times = [o.get("order_time") for o in orders
+                 if isinstance(o.get("order_time"), (int, float))]
+        if len(times) < 2:
+            return True
+        return times[0] <= times[-1]
+
+    def list_orders_paged(self, max_pages: int = None, page_size: int = None,
+                          order_type: int = 0, begin_days: int = 30,
+                          begin_time: int = None, end_time: int = None) -> Dict[str, Any]:
+        """翻页拉订单，**从最新那一端**取证（刚下的单永远在最后一页）
+
+        只看第 1 页必然漏掉客户刚下的单，于是「待发货 0 笔」→ 拿不到 spec →
+        发货后出不了报告。这里先取第 1 页拿 totalItemNum 和排序方向，
+        再按方向决定翻哪几页：
+          - 升序（平台实测）→ 从末页往回翻，先拿最新的单
+          - 降序（平台若改）→ 从第 2 页往后翻
+
+        Args:
+            begin_time / end_time: 显式指定下单时间范围（秒级时间戳）。
+                线上店铺 30 天有 2000+ 笔单，按订单号找一笔几天前的单，
+                落在「第 1 页（最早）」和「末页（最新）」之间——只能按天收窄。
+
+        Returns:
+            {"success", "orders", "pages", "partial", "error_msg"}
+            success=False 只有「第 1 页就失败」；后面某页失败置 partial=True，
+            调用方不能据此对「没有某笔单」下结论。
+        """
+        size = page_size or ORDER_SCAN_PAGE_SIZE
+        limit = max(1, max_pages or ORDER_SCAN_MAX_PAGES)
+        now = int(_time.time())
+        begin_time = int(begin_time) if begin_time else now - max(1, begin_days) * 24 * 3600
+        end_time = int(end_time) if end_time else now
+
+        def _fetch(page_num: int) -> Dict[str, Any]:
+            return self.list_orders(page_num=page_num, page_size=size,
+                                    order_type=order_type,
+                                    begin_time=begin_time, end_time=end_time)
+
+        first = _fetch(1)
+        if not first.get("success"):
+            return {"success": False, "orders": [], "pages": [], "partial": False,
+                    "error_msg": first.get("error_msg") or "查询订单失败"}
+        orders: List[Dict[str, Any]] = list(first.get("orders") or [])
+        pages: List[int] = [1]
+        total = int(first.get("total") or 0)
+        if len(orders) < size or total <= size:
+            return {"success": True, "orders": orders, "pages": pages,
+                    "partial": False, "error_msg": ""}
+
+        total_pages = max(1, (total + size - 1) // size)
+        if self._is_ascending(orders):
+            targets = range(total_pages, 1, -1)
+        else:
+            targets = range(2, total_pages + 1)
+
+        error_msg, partial = "", False
+        for page_num in list(targets)[:limit - 1]:
+            result = _fetch(page_num)
+            if not result.get("success"):
+                error_msg = result.get("error_msg") or "查询订单失败"
+                partial = True
+                break
+            pages.append(page_num)
+            orders.extend(result.get("orders") or [])
+        return {"success": True, "orders": orders, "pages": pages,
+                "partial": partial, "error_msg": error_msg}
 
     def list_orders(self, page_num: int = 1, page_size: int = 20,
                     order_type: int = 0, after_sale_type: int = 0, sort_type: int = 10,
@@ -311,10 +407,13 @@ class MmsOrderAPI(BaseRequest):
         """
         按订单号查找订单（平台无独立详情接口，靠列表分页精确匹配）
 
-        **页大小坑**：recentOrderList 对 pageSize=100 固定回「单页数据量过大或非法」，
-        而 50 实测可用。旧代码用 ORDER_PAGE_SIZE_MAX(=100) 翻页，于是「按订单号查详情」
-        永远失败 → 发货拿不到 goods_id/spec → 报告出不来（线上 21:56 就是这样）。
-        这里用 50 起步，平台仍嫌大就自动降到 20 再试。
+        **三个坑都在这里**：
+        1. pageSize=100 会被平台拒（「单页数据量过大或非法」），50 实测可用，嫌大再降到 20；
+        2. 列表按**下单时间升序**返回（线上 2026-11-03 00:08：第 1 页前 3 笔是 261004 的老单，
+           客户刚下的 261103 单在最后一页），只看第一页等于永远查不到刚下的单
+           → spec 为空 → 发货后没有报告；
+        3. 合并发货页（mergeShippingMap）只含「可合并发货」的普通单不在里面，
+           生产日志实测恒为空，只能当兜底、不能当唯一依据。
 
         Args:
             order_sn:   订单号，如 "261028-296296138371626"
@@ -327,61 +426,73 @@ class MmsOrderAPI(BaseRequest):
             if not order_sn:
                 return {"success": False, "order": None, "error_msg": "订单号不能为空"}
 
-            now = int(_time.time())
-            begin_time = now - max(1, begin_days) * 24 * 3600
+            def scan(max_pages, page_size, begin_time=None, end_time=None):
+                return self.list_orders_paged(
+                    max_pages=max_pages, page_size=page_size, begin_days=begin_days,
+                    begin_time=begin_time, end_time=end_time)
 
-            page_size = DETAIL_PAGE_SIZE
-            for page_num in range(1, DETAIL_MAX_PAGES + 1):
-                result = self.list_orders(
-                    page_num=page_num,
-                    page_size=page_size,
-                    begin_time=begin_time,
-                    end_time=now,
-                )
-                if not result.get("success"):
-                    err = str(result.get("error_msg") or "")
-                    if _is_page_size_invalid(err) and page_size > DETAIL_PAGE_SIZE_FALLBACK:
-                        # 平台嫌单页太大：降一档再打一次
-                        page_size = DETAIL_PAGE_SIZE_FALLBACK
-                        self.logger.warning(
-                            f"[订单查询] 平台拒绝 pageSize={DETAIL_PAGE_SIZE}（{err}），"
-                            f"降到 {page_size} 重试 order_sn={order_sn}")
-                        result = self.list_orders(
-                            page_num=page_num, page_size=page_size,
-                            begin_time=begin_time, end_time=now)
-                    if not result.get("success"):
-                        # recentOrderList 被风控时，用「合并发货页」接口兜底：
-                        # 该接口不受同一套 40002 限制，且返回里带 goods_id / spec，
-                        # 正好是发货要用的查询项目（线上就是这里拿不到 spec 才丢了报告）。
-                        merge = self.list_merge_shipping_orders(page_no=1)
-                        for order in (merge.get("orders") or []):
-                            if order.get("order_sn") == order_sn:
-                                self.logger.info(
-                                    f"[订单查询] 订单列表不可用，改用合并发货页命中 "
-                                    f"order_sn={order_sn} spec={order.get('spec')!r}")
-                                return {"success": True, "order": order, "error_msg": ""}
-                        return {"success": False, "order": None,
-                                "error_msg": result.get("error_msg") or "查询订单失败"}
-
-                orders = result.get("orders") or []
-                for order in orders:
+            def find(result, tag):
+                for order in result.get("orders") or []:
                     if order.get("order_sn") == order_sn:
-                        self.logger.info(f"订单命中 order_sn={order_sn} page_num={page_num}")
+                        self.logger.info(
+                            f"[订单查询] {tag}命中 order_sn={order_sn} "
+                            f"页数={result.get('pages')} spec={order.get('spec')!r}")
                         return {"success": True, "order": order, "error_msg": ""}
+                return None
 
-                # 本页不足一页，说明已到末尾，无需继续翻页
-                if len(orders) < page_size:
-                    break
+            # ① 按订单号里的日期收窄到那一天：店铺 30 天 2000+ 笔，几天前的单既不在
+            #    第 1 页（最早）也不在末页（最新），只有按天查才找得到，而且 1~2 个请求
+            day_range = _order_day_range(order_sn)
+            day_limited = False
+            if day_range:
+                day_result = scan(DETAIL_MAX_PAGES, DETAIL_PAGE_SIZE, *day_range)
+                if not day_result.get("success") and _is_page_size_invalid(
+                        str(day_result.get("error_msg") or "")):
+                    day_result = scan(DETAIL_MAX_PAGES, DETAIL_PAGE_SIZE_FALLBACK, *day_range)
+                hit = find(day_result, "按日期")
+                if hit:
+                    return hit
+                day_limited = _is_rate_limited(str(day_result.get("error_msg") or ""))
 
-            # 最新几笔里没有：再用「合并发货页」接口比一次（它固定只返回待发货单，
-            # 带 goods_id/spec；正常新单都能在这里命中，且不受 recentOrderList 风控影响）
+            # ② 30 天窗口：升序 → 第 1 页 + 末页，兜住「刚下的单」和「最早的单」。
+            #    刚才按天那一枪已经被风控的话，这里不再打（只会更糟），直接走合并发货页。
+            if day_limited:
+                self.logger.warning(
+                    f"[订单查询] 按日期查询已被限流，跳过 30 天窗口 order_sn={order_sn}")
+                result = {"success": False, "orders": [], "pages": [], "partial": False,
+                          "error_msg": "操作太过频繁，请稍后再试！"}
+            else:
+                result = scan(DETAIL_MAX_PAGES, DETAIL_PAGE_SIZE)
+
+            if not result.get("success") and _is_page_size_invalid(
+                    str(result.get("error_msg") or "")):
+                # 页大小被拒：降一档把这次查询救回来
+                result = scan(DETAIL_MAX_PAGES, DETAIL_PAGE_SIZE_FALLBACK)
+
+            hit = find(result, "订单")
+            if hit:
+                return hit
+
+            # 列表里没有（或查不了）：用「合并发货页」接口再比一次（它固定只返回待发货单，
+            # 带 goods_id/spec，且不受 recentOrderList 风控影响）
             merge = self.list_merge_shipping_orders(page_no=1)
             for order in (merge.get("orders") or []):
                 if order.get("order_sn") == order_sn:
                     self.logger.info(
-                        f"[订单查询] 最新订单里没有，合并发货页命中 order_sn={order_sn} "
+                        f"[订单查询] 列表里没有，合并发货页命中 order_sn={order_sn} "
                         f"spec={order.get('spec')!r}")
                     return {"success": True, "order": order, "error_msg": ""}
+
+            if not result.get("success"):
+                return {"success": False, "order": None,
+                        "error_msg": result.get("error_msg") or "查询订单失败"}
+            if result.get("partial"):
+                # 只翻到一部分页，不能断言「没有这单」（否则会被当成已发货/查无此单）
+                self.logger.warning(
+                    f"[订单查询] 只拉到部分页，无法断言订单不存在 order_sn={order_sn} "
+                    f"pages={result.get('pages')} err={result.get('error_msg')}")
+                return {"success": False, "order": None,
+                        "error_msg": result.get("error_msg") or "订单列表未拉全"}
 
             self.logger.warning(f"订单未找到 order_sn={order_sn} 回溯天数={begin_days}")
             return {"success": False, "order": None,

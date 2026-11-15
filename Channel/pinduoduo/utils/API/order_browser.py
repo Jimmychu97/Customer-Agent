@@ -6,10 +6,9 @@
 这里换成「打开已登录的浏览器 → 让页面自己去调接口 → 抓页面收到的响应」，
 签名由浏览器页面自己生成，必然有效。
 """
-import asyncio
 import json
 import os
-import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -112,11 +111,34 @@ def _normalize(item: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-async def _fetch_async(account: str, timeout: float) -> List[Dict[str, Any]]:
+def _order_day_range(order_sn: str):
+    """订单号前缀 261031 -> (2026-10-31 00:00, 2026-11-01 00:00) 的秒级时间戳"""
+    from datetime import datetime, timedelta
+
+    try:
+        prefix = str(order_sn).split("-")[0]
+        if len(prefix) != 6 or not prefix.isdigit():
+            return None
+        day = datetime.strptime(prefix, "%y%m%d")
+        start = int(day.timestamp())
+        return start, int((day + timedelta(days=1)).timestamp())
+    except Exception:
+        return None
+
+
+def _fetch_sync(account: str, timeout: float,
+                order_sn: Optional[str] = None) -> List[Dict[str, Any]]:
+    """用已登录的浏览器抓订单（**同步 API**，调用方都在线程池里）
+
+    为什么用 sync 而不是 asyncio.run(async ...)：每次 asyncio.run 都会新建/关闭一个
+    事件循环，Playwright 的 Node 驱动在多次切换后会 EPIPE 崩掉（线上 15:08 实测：
+    Emitted 'error' event on Socket instance ... code: 'EPIPE'）。
+    sync API 一次调用一个驱动，干净得多。
+    """
     global LAST_FAILURE
     LAST_FAILURE = ""
     _prepare_env()
-    from playwright.async_api import async_playwright
+    from playwright.sync_api import sync_playwright
 
     user_data_dir = _user_dir(account)
     if not user_data_dir.exists():
@@ -124,48 +146,59 @@ async def _fetch_async(account: str, timeout: float) -> List[Dict[str, Any]]:
         return []
 
     captured: List[Dict[str, Any]] = []
-    done = asyncio.Event()
+    first_page = {"total": 0, "size": 0}
+    last_req: Dict[str, Any] = {}
+    current_url = ""
 
-    async def main() -> List[Dict[str, Any]]:
-        async with async_playwright() as p:
-            context = await p.chromium.launch_persistent_context(
+    def on_response(response):
+        if ORDER_LIST_API not in response.url:
+            return
+        try:
+            body = response.json()
+        except Exception:
+            return
+        result = body.get("result") or {}
+        items = result.get("pageItems") or []
+        if items:
+            captured.append({"items": items})
+            first_page["total"] = int(result.get("totalItemNum") or len(items))
+            payload = last_req.get("payload") or {}
+            first_page["size"] = int(payload.get("pageSize") or len(items))
+
+    def on_request(request):
+        # 顺手抄下页面现算的 anti-content：兜底成功一次，HTTP 直连就能恢复一阵
+        try:
+            if "pinduoduo.com" not in (request.url or ""):
+                return
+            headers = request.headers or {}
+            value = headers.get("anti-content") or headers.get("anti_content") or ""
+            if not value:
+                return
+            from Channel.pinduoduo import anti_content as _anti
+
+            _anti.store(account, value)
+            if ORDER_LIST_API in (request.url or ""):
+                import json as _json
+
+                try:
+                    last_req["payload"] = _json.loads(request.post_data or "{}")
+                except Exception:
+                    last_req["payload"] = {}
+                last_req["anti"] = value
+        except Exception:
+            pass
+
+    try:
+        with sync_playwright() as p:
+            context = p.chromium.launch_persistent_context(
                 str(user_data_dir), headless=True, args=LAUNCH_ARGS,
             )
             try:
-                page = context.pages[0] if context.pages else await context.new_page()
-
-                async def on_response(response):
-                    if ORDER_LIST_API not in response.url:
-                        return
-                    try:
-                        body = await response.json()
-                    except Exception:
-                        return
-                    items = ((body.get("result") or {}).get("pageItems")) or []
-                    if items:
-                        captured.append({"items": items})
-                        done.set()
-
+                page = context.pages[0] if context.pages else context.new_page()
                 page.on("response", on_response)
-
-                # 顺手抄下页面现算的 anti-content：兜底成功一次，HTTP 直连就能恢复一阵
-                def on_request(request):
-                    try:
-                        if "pinduoduo.com" not in (request.url or ""):
-                            return
-                        headers = request.headers or {}
-                        value = headers.get("anti-content") or headers.get("anti_content") or ""
-                        if value:
-                            from Channel.pinduoduo import anti_content as _anti
-
-                            _anti.store(account, value)
-                    except Exception:
-                        pass
-
                 page.on("request", on_request)
-
-                await page.goto(ORDER_LIST_PAGE, wait_until="domcontentloaded",
-                                timeout=int(timeout * 1000))
+                page.goto(ORDER_LIST_PAGE, wait_until="domcontentloaded",
+                          timeout=int(timeout * 1000))
                 current_url = getattr(page, "url", "") or ""
                 if "login" in current_url or "mobile_login" in current_url:
                     LAST_FAILURE = "login_expired"
@@ -173,18 +206,60 @@ async def _fetch_async(account: str, timeout: float) -> List[Dict[str, Any]]:
                         "[订单查询] 浏览器兜底：登录态已过期（被跳转到登录页），"
                         "请在程序里重新登录该账号")
                     return []
-                try:
-                    await asyncio.wait_for(done.wait(), timeout=timeout)
-                except asyncio.TimeoutError:
+                deadline = time.time() + timeout
+                while not captured and time.time() < deadline:
+                    page.wait_for_timeout(200)
+                if not captured:
                     logger.info(
                         f"[订单查询] 浏览器兜底：{int(timeout)}s 内没抓到订单列表响应"
                         f"（当前页面 {current_url[:60]}）")
-            finally:
-                await context.close()
-            return []
 
-    try:
-        await main()
+                def fetch_more(extra_payload: Dict[str, Any], tag: str) -> int:
+                    """在页面里用它的 anti-content 再打一次 recentOrderList"""
+                    if not last_req.get("anti"):
+                        return 0
+                    payload = dict(last_req.get("payload") or {})
+                    payload.update(extra_payload)
+                    try:
+                        body = page.evaluate(
+                            """async ({anti, payload}) => {
+                                const r = await fetch(
+                                    'https://mms.pinduoduo.com/mangkhut/mms/recentOrderList',
+                                    {method: 'POST',
+                                     headers: {'content-type': 'application/json',
+                                               'anti-content': anti},
+                                     body: JSON.stringify(payload)});
+                                try { return await r.json(); } catch (e) { return null; }
+                            }""",
+                            {"anti": last_req["anti"], "payload": payload})
+                        items = (((body or {}).get("result") or {}).get("pageItems")) or []
+                        if items:
+                            captured.append({"items": items})
+                            logger.info(f"[订单查询] 浏览器兜底：{tag} {len(items)} 笔")
+                        return len(items)
+                    except Exception as e:
+                        logger.debug(f"[订单查询] 浏览器兜底 {tag} 失败: {e}")
+                        return 0
+
+                # 第 1 页是**最早**的单（平台按时间升序），客户刚下的单在最后一页
+                total, size = first_page["total"], first_page["size"] or 20
+                total_pages = max(1, (total + size - 1) // size)
+                if total_pages > 1:
+                    fetch_more({"pageNumber": total_pages, "pageSize": size},
+                               f"补抓末页 {total_pages}/{total_pages}（共 {total} 笔）")
+
+                # 指定了订单号：再按「下单那一天」收窄查一次（几天前的单不在首末页）
+                if order_sn:
+                    day = _order_day_range(order_sn)
+                    if day:
+                        fetch_more({"pageNumber": 1, "pageSize": 50,
+                                    "groupStartTime": day[0], "groupEndTime": day[1]},
+                                   f"按日期补抓 {str(order_sn)[:6]}")
+            finally:
+                try:
+                    context.close()
+                except Exception:
+                    pass
     except Exception as e:
         logger.warning(f"[订单查询] 浏览器兜底失败: {e}")
         return []
@@ -197,21 +272,34 @@ async def _fetch_async(account: str, timeout: float) -> List[Dict[str, Any]]:
     pending = [o for o in orders if o.get("pending_shipment")]
     logger.info(
         f"[订单查询] 浏览器兜底：抓到订单 {len(orders)} 笔，其中待发货 {len(pending)} 笔")
-    return pending
+    if not order_sn:
+        return pending
+    # 指定了订单号：把这一单本身也带回去（哪怕不是待发货，也要能判状态/拿 spec）
+    hit = next((o for o in orders if str(o.get("order_sn")) == str(order_sn)), None)
+    if hit is None:
+        return pending
+    logger.info(
+        f"[订单查询] 浏览器兜底命中指定订单 order_sn={order_sn} "
+        f"待发货={hit.get('pending_shipment')} spec={hit.get('spec')!r}")
+    return pending + [hit]
 
 
 def fetch_pending_orders_via_browser(
-    account: str, timeout: float = 20.0
+    account: str, timeout: float = 20.0, order_sn: Optional[str] = None
 ) -> List[Dict[str, Any]]:
-    """同步入口（供线程池调用）：返回该店铺当前的待发货订单，失败返回空列表"""
+    """同步入口（供线程池调用）：返回待发货订单；给了 order_sn 就把那一单也带上
+
+    order_sn 用来在「30 天 2000+ 笔」的店铺里定位几天前的那一笔（按日期收窄），
+    发货前核对状态、拿 spec 都靠它。
+    """
     if not account:
         return []
+    from Channel.pinduoduo import browser_gate
+
+    profile = _user_dir(account).name
     try:
-        return asyncio.run(_fetch_async(str(account), timeout))
-    except RuntimeError as e:
-        # 已经在事件循环里跑（不该发生，调用方都在线程池）
-        logger.warning(f"[订单查询] 浏览器兜底无法在事件循环内执行: {e}")
-        return []
+        with browser_gate.locked(profile, what=f"订单兜底 {account}"):
+            return _fetch_sync(str(account), timeout, order_sn=order_sn)
     except Exception as e:
         logger.warning(f"[订单查询] 浏览器兜底异常: {e}")
         return []

@@ -169,7 +169,8 @@ async def main() -> int:
         return {"success": True, "result": "型号信息: IPHONE 13 MIDNIGHT 256GB"}
 
     async def fake_sender(serial, goods_id, spec, report_data, order_id,
-                          shop_id, user_id, from_uid, voucher_success_text=""):
+                          shop_id, user_id, from_uid, voucher_success_text="",
+                          on_empty_note=""):
         sent["report"] = report_data
 
     gsx_api.query_gsxunlocking = fake_gsx

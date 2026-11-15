@@ -449,12 +449,13 @@ class ShipMixin:
         self._set_confirm_pending(
             shop_id, from_uid, kind="query", sn=sn, goods_id=goods_id, spec=spec or "",
             query_key=query_key, order_id=order_id, order_sn=order_sn or "")
-        text = self._serial_confirm_text(sn, prefix)
+        text = self._serial_confirm_text(
+            sn, prefix or self._serial_confirm_project_prefix(spec or "", order_sn or ""))
         await self._send(shop_id, user_id, from_uid, text)
         self._record_message(f"pinduoduo{from_uid}", "assistant", text)
         self.logger.info(
             f"[核销] 序列号待客户确认后才查 sn={sn} order_sn={order_sn!r} "
-            f"order_id={order_id} from_uid={from_uid}")
+            f"spec={spec!r} order_id={order_id} from_uid={from_uid}")
 
     async def _ask_serial_only_confirm(self, sn: str, order_id: Optional[int],
                                        shop_id: str, user_id: str, from_uid: str) -> None:
@@ -485,6 +486,17 @@ class ShipMixin:
             f"[核销] 客户已确认序列号，开始查验机 sn={sn} order_sn={order_sn!r} "
             f"order_id={order_id} spec={spec!r}")
         if info.get("kind") == "serial":
+            # 订单卡可能已经先落库，只是订单卡任务还没来得及把序列号绑定上。
+            # 确认时回查本地待处理订单，直接续接查询，不再让客户重复发送订单卡。
+            linked = self._pending_order_for_serial(shop_id, from_uid, sn)
+            if linked and linked.get("order_sn"):
+                self._attach_serial(linked.get("order_id"), sn)
+                self.logger.info(
+                    f"[订单] 序列号确认时续接已落库订单，直接查询 "
+                    f"order_sn={linked['order_sn']} sn={sn}")
+                return await self._handle_serial_then_ship(
+                    sn, linked["order_sn"], None, "", "",
+                    shop_id, user_id, from_uid, session_id)
             # 只确认了设备标识，尚无订单就不能判定激活锁/全面验机套餐，更不能发货。
             self._mark_serial_confirmed(shop_id, from_uid, sn)
             reply = (
@@ -759,7 +771,22 @@ class ShipMixin:
 
         # 序列号先到时只保存并让客户确认。订单尚未到达时，不能猜测查询套餐。
         if not order_sn:
-            order_id = self._save_standalone_serial(sn, shop_id, from_uid)
+            # 订单卡可能刚落库、只是本条没看到它；那里的序列号还是按「客户以前用过的」
+            # 自动填的老机器。客户这条消息里亲手打出来的序列号必须盖过它，
+            # 否则订单行永远留着老序列号，后面订单卡一到就按老序列号查，
+            # 新发的这台机器永远查不到（2026-11-09 09:24 线上事故：J2YJNXKXPC 不查）。
+            order_id = self._bind_typed_serial_to_pending_order(sn, shop_id, from_uid)
+            if order_id is None:
+                order_id = self._save_standalone_serial(sn, shop_id, from_uid)
+            else:
+                # 订单行上的老序列号已经被客户的新序列号顶掉了，那条老的「待确认」
+                # 必须一起作废，否则客户回一句「确认」就会拿老机器去查验机。
+                stale = self._peek_confirm_pending(shop_id, from_uid)
+                if stale and str(stale.get("sn") or "") not in ("", str(sn)):
+                    self._pop_confirm_pending(shop_id, from_uid)
+                    self.logger.info(
+                        f"[核销] 客户发了新序列号，作废旧序列号的待确认 "
+                        f"old={stale.get('sn')!r} new={sn!r}")
             if self._serial_needs_confirm(shop_id, from_uid, sn):
                 await self._ask_serial_only_confirm(sn, order_id, shop_id, user_id, from_uid)
             else:

@@ -30,7 +30,10 @@ from Agent.CustomerAgent.tools import (
 )
 from bridge.context import Context
 from bridge.reply import Reply, ReplyType
-from Agent.CustomerAgent.custom.session_manager import SessionManager
+from Agent.CustomerAgent.custom.session_manager import (
+    SessionManager,
+    get_session_manager,
+)
 from Agent.CustomerAgent.custom.tool_decorator import get_tools_for_llm
 from utils.logger_loguru import get_logger
 
@@ -139,8 +142,8 @@ class CustomerAgent(Bot):
             else:
                 self._vision_client = None
 
-            # 5. 初始化会话管理器
-            self._session_manager = SessionManager(
+            # 5. 初始化会话管理器（按 db_path 复用，别每条消息都新建 Engine）
+            self._session_manager = get_session_manager(
                 db_path=self._config.db_path,
                 token_window=self._config.token_window,
                 compress_ratio=self._config.compress_ratio,

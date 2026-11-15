@@ -35,6 +35,46 @@ from typing import Dict
 from typing import Optional
 
 
+_recent_handled: Dict[str, float] = {}
+
+
+def _recently_handled(key: str, ttl: float = 600.0) -> bool:
+    """同一张订单卡/同一条序列号是否刚处理过（平台会重复推送同一条消息）"""
+    import time
+
+    ts = _recent_handled.get(key)
+    return bool(ts and time.time() - ts < ttl)
+
+
+def _mark_handled(key: str) -> None:
+    import time
+
+    now = time.time()
+    _recent_handled[key] = now
+    if len(_recent_handled) > 2000:      # 只留最近 10 分钟，别让表无限长
+        for k, ts in list(_recent_handled.items()):
+            if now - ts > 600:
+                _recent_handled.pop(k, None)
+
+
+def _serial_first_enabled() -> bool:
+    """「序列号优先」流程开关：默认开（config.json → flow.serial_first）
+
+    环境变量 AGENT_SERIAL_FIRST=0 可临时关掉（老流程回归测试用）。
+    """
+    import os
+
+    env = os.environ.get("AGENT_SERIAL_FIRST")
+    if env is not None:
+        return env.strip() not in ("0", "false", "False", "")
+    try:
+        from config import config
+
+        return bool(config.get("flow.serial_first", True))
+    except Exception:
+        return True
+
+
 class VoucherDetectionHandler(StateMixin, TextsMixin, NotifyMixin, OrdersMixin, PlatformMixin, FlowsMixin, ServiceModeMixin, VerifyMixin, ShipMixin, ReportMixin, BaseHandler):
     def __init__(self):
         super().__init__("VoucherDetectionHandler")
@@ -142,6 +182,21 @@ class VoucherDetectionHandler(StateMixin, TextsMixin, NotifyMixin, OrdersMixin, 
         goods_id = metadata.get("goods_id") or order_info.get("goods_id")
         spec = str(metadata.get("spec") or order_info.get("spec") or "")
         goods_name = str(metadata.get("goods_name") or order_info.get("goods_name") or "")
+
+        # ── 序列号优先（用户口径 2026-11-03）──────────────────────────────────
+        # 1) 商品类型只从「发货功能」读取参数获得（发货时读到的那一单），不再用订单查询/
+        #    服务模式/提示词/下单目的推断；
+        # 2) 客户给了序列号就**必须**查 GSX 并把结果反馈，不能跳过；
+        # 3) 只有「序列号 + 订单」都在才发货：只有序列号 → 查完等订单；只有订单 → 要序列号；
+        # 4) 订单只用于发货匹配，不参与商品类型判断（也就不再为判目的去打订单查询）。
+        if sn and not coupon_no and _serial_first_enabled():
+            try:
+                _msg_id = str(getattr(context.kwargs, "msg_id", "") or "")
+            except Exception:
+                _msg_id = ""
+            return await self._handle_serial_then_ship(
+                sn, order_sn, goods_id, spec, goods_name,
+                shop_id, user_id, from_uid, f"pinduoduo{from_uid}", msg_id=_msg_id)
 
         # 有序列号/订单号却没有商品上下文时：先按「客户订单」认领。
         # 订单里的商品ID才是准的——历史消息可能停在别的商品上，据此判定就会向客户要卡券。
@@ -303,7 +358,7 @@ class VoucherDetectionHandler(StateMixin, TextsMixin, NotifyMixin, OrdersMixin, 
                 guide = (
                     f"✅ 已记录您的序列号/IMEI：{final_sn or sn}\n"
                     f"请先核对一下这个序列号/IMEI 是否正确（不对就把正确的发我）\n\n"
-                    f"麻烦把【订单卡片】或【订单号】发我（点击聊天框右下角「+」→ 选择「订单」→ 发送订单卡片），"
+                    f"麻烦把【订单卡片】发我（点击聊天框右下角「+」→ 选择「订单」→ 发送订单卡片），"
                     f"我按订单核对查询项目后，再请您确认一次就发货并出报告～"
                 )
                 await self._send(shop_id, user_id, from_uid, guide)
@@ -321,7 +376,8 @@ class VoucherDetectionHandler(StateMixin, TextsMixin, NotifyMixin, OrdersMixin, 
         # 客户只发订单号：按订单号核对历史单（含已发货），能出报告就直接出
         if order_sn and not sn and not coupon_no:
             return await self._handle_order_no_only(
-                shop_id, user_id, from_uid, order_sn, f"pinduoduo{from_uid}")
+                shop_id, user_id, from_uid, order_sn, f"pinduoduo{from_uid}",
+                goods_id=goods_id, spec=spec, goods_name=goods_name)
 
         if not sn and not coupon_no and not (ship_branch and order_sn):
             self.logger.info(f"[核销] 本条消息未提取到卡券号/序列号 pending={pending!r}，跳过核销处理 content={content[:40]!r}")

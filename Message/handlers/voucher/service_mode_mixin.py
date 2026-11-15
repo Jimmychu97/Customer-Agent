@@ -149,3 +149,16 @@ class ServiceModeMixin:
         except Exception as e:
             self.logger.error(f"[核销] 查询验机配置失败: {e}")
             return empty
+
+    def _query_type_key(self, goods_id, spec: str, query_cfg: Optional[Dict[str, Any]] = None) -> str:
+        """返回查询项目的稳定身份键，用于隔离同一序列号的不同查询套餐。"""
+        cfg = query_cfg if query_cfg is not None else self._get_query_config(
+            str(goods_id or ""), spec or "")
+        provider, service_id = "", ""
+        if cfg.get("zhenxin_server_id"):
+            provider, service_id = "zhenxin", str(cfg["zhenxin_server_id"])
+        elif cfg.get("server_id"):
+            provider, service_id = "gsx", str(cfg["server_id"])
+        if not (goods_id or spec or service_id):
+            return ""
+        return f"{str(goods_id or '')}|{str(spec or '')}|{provider}|{service_id}"

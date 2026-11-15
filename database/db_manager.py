@@ -75,6 +75,8 @@ class DatabaseManager:
             targets = [
                 ('product_knowledge', 'service_mode', 'INTEGER NOT NULL DEFAULT 0'),
                 ('orders', 'order_sn', 'VARCHAR(100)'),
+                # 同一台设备可购买激活锁、全面验机等不同查询项目，必须按项目隔离订单记录。
+                ('orders', 'query_key', 'VARCHAR(500)'),
                 ('orders', 'service_mode', 'INTEGER'),
                 # 发货完成与核销成功必须分开记：旧版用 status=4 表示「免卡券（发货）完成」
                 ('orders', 'shipped_at', 'DATETIME'),

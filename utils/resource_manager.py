@@ -47,6 +47,31 @@ class WebSocketResourceManager:
 
         self.logger.debug(f"已注册WebSocket连接: {name or '未命名'}")
 
+    async def close_websocket(self, websocket: Any) -> None:
+        """只关掉指定的这一条连接（重连时用：别把别的账号的连接一起关了）"""
+        if websocket is None:
+            return
+        try:
+            if hasattr(websocket, 'close') and not getattr(websocket, 'closed', False):
+                if asyncio.iscoroutinefunction(websocket.close):
+                    await websocket.close()
+                else:
+                    websocket.close()
+        except Exception as e:
+            self.logger.debug(f"关闭WebSocket失败（忽略）: {e}")
+        finally:
+            self.unregister_websocket(websocket)
+
+    def unregister_websocket(self, websocket: Any) -> None:
+        """把已关闭的连接从登记表里摘掉"""
+        if websocket is None:
+            return
+        self._connection_names.pop(id(websocket), None)
+        for ref in list(self._connections):
+            current = ref()
+            if current is None or current is websocket:
+                self._connections.discard(ref)
+
     async def cleanup_all(self) -> None:
         """
         清理所有注册的WebSocket连接

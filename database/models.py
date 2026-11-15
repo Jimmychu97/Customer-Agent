@@ -240,6 +240,8 @@ class Order(Base):
                     comment='状态：0-待核销，1-核销成功，2-核销失败，3-已过期，4-免卡券(发货)完成')
     created_at = Column(DateTime, default=datetime.now, nullable=False, comment='创建时间')
     order_sn = Column(String(100), nullable=True, index=True, comment='拼多多订单号（发货流程使用）')
+    # 查询项目身份：按商品/规格/查询接口编码区分同一台设备的不同付费查询，避免激活锁与全面验机串单。
+    query_key = Column(String(500), nullable=True, index=True, comment='查询项目身份键（商品+规格+接口编码）')
     service_mode = Column(Integer, nullable=True, comment='本单实际执行的服务模式：1-发货，2-卡券核销')
     # 发货成功时间：与"核销成功(status=1)"分开记，避免两种服务互相误判
     shipped_at = Column(DateTime, nullable=True, comment='发货成功时间；为空表示未发货')

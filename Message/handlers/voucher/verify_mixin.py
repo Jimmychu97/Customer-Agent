@@ -50,6 +50,7 @@ class VerifyMixin:
             )
             return f"✅ 该卡券已核销成功，无需重复核销\n卡券号：{coupon_no}", _VOUCHER_SUCCESS
         self.logger.info(f"[核销] 双条件齐备，触发核销 order_id={order_id}")
+        await self._notify_query_pending(shop_id, user_id, from_uid, sn)
         result_text, gsx_params = await asyncio.to_thread(
             self._query_and_verify,
             sn, coupon_no, shop_id, user_id, from_uid, order_id

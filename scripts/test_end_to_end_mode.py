@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """完整跑线：卡券商品走卡券，发货商品走发货（离线，不联网）
 
 用和线上同构的数据（同一店铺：一个「仅发货」商品 + 一个「卡券核销」商品），
@@ -27,6 +27,7 @@ except Exception:
     pass
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("AGENT_SERIAL_FIRST", "0")  # 这些用例回归「老流程」；新流程见 test_serial_first_flow.py
 
 # 自测的临时数据库统一放到 temp/ 下，免得在项目根堆一堆 ship_guard_xxx 目录
 tempfile.tempdir = os.path.join(
@@ -95,7 +96,12 @@ def make_db():
 
 
 class Harness:
+    # 被 Harness 替换掉的「真实」订单详情查询（S31 全链路自检要把它装回去）
+    original_detail = None
+
     def __init__(self):
+        if Harness.original_detail is None:
+            Harness.original_detail = order_lookup.get_order_detail
         self.sent = []
         self.sent_by_uid = {}
         self.ship_calls = []
@@ -116,10 +122,13 @@ class Harness:
             return True
 
         async def fake_report_sender(serial, goods_id, spec, report_data, order_id,
-                                     shop_id, user_id, from_uid, voucher_success_text=""):
+                                     shop_id, user_id, from_uid, voucher_success_text="",
+                                     on_empty_note=""):
             self.reports.append(report_data)
             if voucher_success_text:
                 self.sent.append(voucher_success_text)
+            if on_empty_note:
+                self.sent.append(on_empty_note)
 
         def fake_ship(order_sn, shop_id, user_id):
             self.ship_calls.append(order_sn)
@@ -745,6 +754,85 @@ async def main():
     await h.send("确认")
     check("S30 确认后发货", h.ship_calls == [bought_sn], h.ship_calls)
     check("S30 确认后按 1014 查", h.gsx_calls == ["1014"], h.gsx_calls)
+
+    print("S31 全链路自检：recentOrderList 40002 → 浏览器兜底拿状态+spec → 真发货 → 真出报告")
+    h.reset()
+    clear_orders(db)
+    sn_order = "261103-777888999000111"
+    add_order(db, sn_order, sn="", status=0)
+    h.pending_summary = {"status": "empty", "orders": []}
+
+    from Channel.pinduoduo.utils.API import order_api as oa
+    from core import order_lookup as _ol
+
+    patched_detail = _ol.get_order_detail          # Harness 装的假函数
+    real_delays = _ol._DETAIL_RETRY_DELAYS
+    orig_api = oa.MmsOrderAPI
+    orig_browser = _ol._fetch_orders_via_browser
+    browser_hits = []
+
+    class FlakyAPI:
+        """平台一直回 40002（与线上 13:05/13:21 一致）"""
+
+        def __init__(self, shop_id, user_id):
+            self.shop_id, self.user_id = shop_id, user_id
+
+        def list_orders(self, **kw):
+            return {"success": False, "total": 0, "orders": [],
+                    "error_msg": "操作太过频繁，请稍后再试！"}
+
+        def list_orders_paged(self, **kw):
+            return {"success": False, "orders": [], "pages": [], "partial": False,
+                    "error_msg": "40002 操作太过频繁，请稍后再试！"}
+
+        def list_merge_shipping_orders(self, page_no=1):
+            return {"success": True, "total": 0, "orders": [], "error_msg": ""}
+
+        def list_pending_shipment_orders(self, page_num=1, page_size=20):
+            return {"success": True, "total": 0, "orders": [], "scanned": 0, "error_msg": ""}
+
+        def get_order_by_sn(self, order_sn, begin_days=30):
+            return {"success": False, "order": None,
+                    "error_msg": "40002 操作太过频繁，请稍后再试！"}
+
+    def fake_browser(account, order_sn=None):
+        browser_hits.append(account)
+        return [{"order_sn": sn_order, "goods_id": SHIP_GOODS,
+                 "goods_name": "苹果gsx验机查询序列号", "spec": SPEC,
+                 "shipping_status": 0, "pay_status": 2, "pending_shipment": True}]
+
+    oa.MmsOrderAPI = FlakyAPI
+    _ol.get_order_detail = Harness.original_detail
+    _ol._fetch_orders_via_browser = fake_browser
+    _ol._DETAIL_RETRY_DELAYS = (0.0, 0.0)   # 别真睡 6 秒
+    os.environ["ORDER_BROWSER_FALLBACK"] = "1"
+    _ol.clear_cache()
+    try:
+        detail = _ol.get_order_detail(SHOP_ID, USER_ID, sn_order, retries=2)
+        check("S31 风控时详情由浏览器补回", detail is not None, detail)
+        check("S31 补回 spec（报告要用）", (detail or {}).get("spec") == SPEC, detail)
+        check("S31 判为待发货", (detail or {}).get("pending_shipment") is True, detail)
+
+        await h.send("订单号 %s" % sn_order)
+        await h.send("序列号 %s" % SERIAL)
+        if not h.ship_calls:
+            await h.send("确认")
+        check("S31 真的调了发货接口", h.ship_calls == [sn_order],
+              (h.ship_calls, h.all_text()))
+        check("S31 报告按该 spec 的编码查（真心 1014）", h.gsx_calls == ["1014"], h.gsx_calls)
+        check("S31 报告已发给客户", h.reports != [], h.reports)
+        with db.session_scope() as s:
+            rows = s.query(Order).filter(Order.order_sn == sn_order).all()
+            states = [(r.id, r.status, bool(r.shipped_at)) for r in rows]
+            check("S31 订单落发货成功状态(4)", any(st[1] == 4 for st in states), states)
+        check("S31 浏览器兜底真的被用上", browser_hits != [], browser_hits)
+    finally:
+        oa.MmsOrderAPI = orig_api
+        _ol.get_order_detail = patched_detail
+        _ol._fetch_orders_via_browser = orig_browser
+        _ol._DETAIL_RETRY_DELAYS = real_delays
+        os.environ["ORDER_BROWSER_FALLBACK"] = "0"
+        _ol.clear_cache()
 
     shutil.rmtree(tmpdir, ignore_errors=True)
     print("\n合计: %d 通过 / %d 失败" % (_results["pass"], _results["fail"]))

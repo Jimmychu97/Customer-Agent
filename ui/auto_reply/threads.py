@@ -60,6 +60,9 @@ class AutoReplyThread(QThread):
         super().__init__()
         self.account_data = account_data
         self.channel = None
+        # 必须先占位：run() 里如果 new_event_loop 之前就失败，finally 里访问
+        # self.loop 会再抛一次 AttributeError，把真正的异常盖掉（线程静默死掉）
+        self.loop = None
         self.logger = get_logger("AutoReplyThread")
 
     def run(self):
@@ -95,12 +98,27 @@ class AutoReplyThread(QThread):
             self.loop.run_forever()
 
         except Exception as e:
-            self.logger.error(f"自动回复线程启动失败: {e}")
-            self.connection_failed.emit(str(e))
+            # 线程里的异常不会经过 sys.excepthook 之外任何兜底，必须带堆栈落盘，
+            # 否则界面上只表现为「这个号不动了」，日志里什么都没有
+            self.logger.opt(exception=True).error(
+                f"自动回复线程异常退出 account={self.account_data.get('username')}: {e}")
+            try:
+                self.connection_failed.emit(str(e))
+            except Exception:
+                pass
         finally:
-            if self.loop.is_running():
-                self.loop.stop()
-            self.loop.close()
+            # 不管成功失败都要能把循环收干净；loop 可能压根没建起来
+            loop = getattr(self, "loop", None)
+            if loop is not None:
+                try:
+                    if loop.is_running():
+                        loop.stop()
+                except Exception:
+                    pass
+                try:
+                    loop.close()
+                except Exception as e:
+                    self.logger.debug(f"关闭事件循环失败（忽略）: {e}")
 
     def stop(self):
         """停止后端引擎"""

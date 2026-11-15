@@ -101,9 +101,17 @@ def add_order(db, order_sn, service_mode, session_id: str = CUST_UID, sn: str = 
                           status=0, order_sn=order_sn, service_mode=service_mode))
 
 
+_msg_seq = {"n": 0}
+
+
+def _next_msg_id() -> str:
+    _msg_seq["n"] += 1
+    return "msg%d" % _msg_seq["n"]
+
+
 def make_context(content: str) -> Context:
     return Context.create_pinduoduo_context(
-        content=content, msg_id="msg", from_uid=CUST_UID, to_uid="cs", nickname="n",
+        content=content, msg_id=_next_msg_id(), from_uid=CUST_UID, to_uid="cs", nickname="n",
         user_msg_type=ContextType.TEXT, shop_id=SHOP_ID, user_id=USER_ID,
         username="u", channel_type=ChannelType.PINDUODUO,
     )
@@ -279,12 +287,13 @@ async def scenario_dispatch(db):
     check("C2 未确定不提卡券", "卡券" not in reply, reply)
     check("C2 有实际回复（不静默）", bool(reply), reply)
 
-    # C3 核销商品 + 客户只发序列号 → 仍然索要卡券（既有行为不变）
+    # C3 2026-11-03 新口径：商品类型只从发货读取；客户给了序列号就必须查询反馈，
+    #    不再按「核销商品」去索要卡券（卡券不再参与序列号消息的分派）
     clear_orders(db)
     h.picked = {"goods_id": GOODS_VOUCHER, "spec": "特惠激活锁", "order_sn": ORDER_SN}
     reply = await h.send(f"序列号 {SERIAL}")
-    check("C3 核销商品仍索要卡券", "卡券" in reply, reply)
-    check("C3 告知去查看卡券", "查看卡券" in reply, reply)
+    check("C3 只发序列号先查询反馈，不索要卡券", "卡券" not in reply, reply)
+    check("C3 提示补订单卡片（发货要用）", "订单卡片" in reply, reply)
 
     # C4 仅发货商品 + 客户发卡券 → 不走核销，也不让客户去查看卡券
     clear_orders(db)

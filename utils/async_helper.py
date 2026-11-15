@@ -73,6 +73,15 @@ def run_async_in_thread(coro: Coroutine, timeout: Optional[float] = None) -> Any
 
     适用于需要在独立线程中隔离运行的情况。
 
+    为什么不用 ThreadPoolExecutor：`with ThreadPoolExecutor(...)` 退出时会
+    `shutdown(wait=True)` 去 join 工作线程，于是 `future.result(timeout=...)`
+    的超时**形同虚设** —— 超时抛出后还要继续等那个线程跑完，
+    调用方（登录/重登）就被一个卡死的浏览器拖住。线上「重登一直不返回、
+    自动回复像死了一样」就是这么来的。
+
+    这里改用守护线程 + Event 等待：超时立刻返回，被放弃的协程留在守护线程里
+    自己跑完（进程退出时不会拖住），闸门也会在它结束时正常释放。
+
     Args:
         coro: 协程对象
         timeout: 超时时间（秒），None表示不限制
@@ -83,8 +92,27 @@ def run_async_in_thread(coro: Coroutine, timeout: Optional[float] = None) -> Any
     Raises:
         TimeoutError: 如果超时
     """
-    import concurrent.futures
+    import threading
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(asyncio.run, coro)
-        return future.result(timeout=timeout)
+    box: dict = {"done": False}
+
+    def _runner():
+        try:
+            box["result"] = asyncio.run(coro)
+        except BaseException as e:  # noqa: BLE001 - 原样抛回调用线程
+            box["error"] = e
+        finally:
+            box["done"] = True
+            box["event"].set()
+
+    box["event"] = threading.Event()
+    worker = threading.Thread(target=_runner, name="async-runner", daemon=True)
+    worker.start()
+
+    finished = box["event"].wait(timeout)
+    if not finished:
+        raise TimeoutError(f"异步任务 {timeout}s 内未完成（已放弃等待，任务自行继续）")
+
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")

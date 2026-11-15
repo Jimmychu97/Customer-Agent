@@ -28,9 +28,9 @@ class NotifyMixin:
         """
         try:
             from Agent.CustomerAgent.custom.agent_config import AgentConfig
-            from Agent.CustomerAgent.custom.session_manager import SessionManager
+            from Agent.CustomerAgent.custom.session_manager import get_session_manager
             agent_config = AgentConfig.load_from_config()
-            SessionManager(
+            get_session_manager(
                 db_path=agent_config.db_path,
                 token_window=agent_config.token_window,
                 compress_ratio=agent_config.compress_ratio,

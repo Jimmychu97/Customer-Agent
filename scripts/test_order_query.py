@@ -81,6 +81,9 @@ class FakeApi(oa.MmsOrderAPI):
     def _ensure_anti_content(self, force=False):  # 测试里不真去开浏览器
         return None
 
+    def _warm_anti_content(self):  # 不spawn后台签名线程
+        return None
+
 
 def rate_limited():
     return {"success": False, "errorCode": 40002, "errorMsg": "操作太过频繁，请稍后再试！"}
@@ -180,19 +183,21 @@ def _headers_without_cache(api):
 
 
 def scenario_retry():
-    print("Q6 40002 时换新签名重试一次")
+    print("Q6 40002 时不原地阻塞重试：作废签名 + 催后台重取，把这一轮交给兜底")
     anti_content.store(ACCOUNT, "SIG_OLD")
     papers = [rate_limited(), list_ok()]
     api = FakeApi(papers)
-    # 只有「40002 后强制刷新」才会拿到新签名；普通 ensure 保持旧值
-    api._ensure_anti_content = (
-        lambda force=False: anti_content.store(ACCOUNT, "SIG_NEW") if force else None)
+    warmed = {"n": 0}
+    api._warm_anti_content = lambda: warmed.__setitem__("n", warmed["n"] + 1)
     try:
         result = api.list_orders(page_num=1, page_size=50)
-        check("Q6 重试后查询成功", result.get("success") is True, result)
-        check("Q6 第一次用的是旧签名", api.calls[0]["anti"] == "SIG_OLD", api.calls[:1])
-        check("Q6 重试用的是新签名", api.calls[1]["anti"] == "SIG_NEW", api.calls[1:])
-        check("Q6 订单带出 spec", (result.get("orders") or [{}])[0].get("spec") == SPEC, result)
+        check("Q6 40002 立刻返回失败（不卡消息处理）", result.get("success") is False, result)
+        check("Q6 只打了一次请求（不再原地重试，免得把风控拖长）",
+              len([c for c in api.calls if c["url"] == api.ORDER_LIST_URL]) == 1,
+              api.calls)
+        check("Q6 40002 时作废签名缓存", anti_content.current(ACCOUNT) == "",
+              anti_content.current(ACCOUNT))
+        check("Q6 催了后台重取签名", warmed["n"] >= 2, warmed)
     finally:
         anti_content.invalidate(ACCOUNT)
 
@@ -200,7 +205,7 @@ def scenario_retry():
 def scenario_merge_fallback():
     print("Q7 列表被风控 → 合并发货页兜底命中订单号")
     anti_content.store(ACCOUNT, "SIG_A")
-    papers = [rate_limited(), rate_limited(), merge_ok()]
+    papers = [rate_limited(), merge_ok()]
     api = FakeApi(papers)
     api._ensure_anti_content = lambda force=False: None
     try:
@@ -217,7 +222,7 @@ def scenario_merge_fallback():
 
 
 def scenario_page_size():
-    print("Q9 按订单号查详情：只比最新前 10 笔，平台嫌大自动降到 5")
+    print("Q9 按订单号查详情：平台嫌 pageSize 大就自动降档")
     anti_content.store(ACCOUNT, "SIG_A")
     too_big = {"success": False, "errorCode": 4000000,
                "errorMsg": "单页数据量过大或非法"}
@@ -232,8 +237,100 @@ def scenario_page_size():
         check("Q9 平台嫌大后降到 5 重试", 5 in sizes, sizes)
         check("Q9 降级后命中订单并带出 spec",
               (result.get("order") or {}).get("spec") == SPEC, result)
-        check("Q9 只翻 1 页（ORDER_DETAIL_MAX_PAGES=1）",
-              len(sizes) <= 2 and oa.DETAIL_MAX_PAGES == 1, (sizes, oa.DETAIL_MAX_PAGES))
+        check("Q9 至少 2 页（末页才是最新单）",
+              oa.DETAIL_MAX_PAGES >= 2, oa.DETAIL_MAX_PAGES)
+    finally:
+        anti_content.invalidate(ACCOUNT)
+
+
+def list_page(items, total=None):
+    return {"success": True, "result": {
+        "totalItemNum": total if total is not None else len(items),
+        "pageItems": items,
+    }}
+
+
+def _order(sn, spec, ts, status="待发货", shipping=0, pay=2):
+    return {"order_sn": sn, "goods_id": "1010294008341", "spec": spec,
+            "goods_name": "gsx验机", "shipping_status": shipping, "pay_status": pay,
+            "order_status_str": status, "order_time": ts}
+
+
+class PagedFakeApi(FakeApi):
+    """按 pageNumber/pageSize 真分页的服务端替身（订单按时间升序，和线上一致）"""
+
+    def __init__(self, orders):
+        super().__init__([])
+        self.orders = list(orders)
+
+    def post(self, url, json_data=None, headers=None):
+        if url != self.ORDER_LIST_URL:
+            return merge_ok()
+        self.calls.append({"url": url, "anti": (headers or {}).get("anti-content"),
+                           "payload": dict(json_data or {})})
+        num = int((json_data or {}).get("pageNumber") or 1)
+        size = int((json_data or {}).get("pageSize") or 10)
+        chunk = self.orders[(num - 1) * size: num * size]
+        return list_page(chunk, total=len(self.orders))
+
+
+def scenario_ascending_last_page():
+    print("Q12 列表升序返回：刚下的单在末页，必须翻末页才拿得到 spec")
+    anti_content.store(ACCOUNT, "SIG_A")
+    # 升序：前 20 笔是已收货的老单，最后 2 笔（末页）才是客户刚下的
+    old = [_order("261004-00000000000%04d" % i, "旧规格", 1785000000 + i,
+                  "已收货", 2, 2) for i in range(20)]
+    new = [_order("261103-000000000000001", "旧规格", 1793179200),
+           _order(ORDER_SN, SPEC, 1793179300)]
+    api = PagedFakeApi(old + new)
+    api._ensure_anti_content = lambda force=False: None
+    api._warm_anti_content = lambda: None      # 测试里不开浏览器
+    try:
+        result = api.list_orders_paged(max_pages=2, page_size=10)
+        check("Q12 第 1 页是最老的单", result.get("pages") == [1, 3], result.get("pages"))
+        sns = [o.get("order_sn") for o in result.get("orders") or []]
+        check("Q12 拿到刚下的单", ORDER_SN in sns, sns[:3])
+
+        detail_api = PagedFakeApi(old + new)
+        detail_api._ensure_anti_content = lambda force=False: None
+        detail_api._warm_anti_content = lambda: None
+        detail = detail_api.get_order_by_sn(ORDER_SN)
+        check("Q12 按订单号查得到 spec",
+              (detail.get("order") or {}).get("spec") == SPEC, detail)
+    finally:
+        anti_content.invalidate(ACCOUNT)
+
+
+def scenario_paged_partial():
+    print("Q13 某页失败 → partial，不能据此断言「没有这单」")
+    anti_content.store(ACCOUNT, "SIG_A")
+
+    class FlakyApi(PagedFakeApi):
+        """末页（最新）被风控：第 1 页能拿到，但绝不能因此说「没这单」"""
+
+        def post(self, url, json_data=None, headers=None):
+            if url == self.ORDER_LIST_URL and int(
+                    (json_data or {}).get("pageNumber") or 1) > 1:
+                self.calls.append({"url": url, "anti": None,
+                                   "payload": dict(json_data or {})})
+                return rate_limited()
+            return super().post(url, json_data, headers)
+
+    orders = [_order("261004-00000000000%04d" % i, "旧规格", 1785000000 + i,
+                     "已收货", 2, 2) for i in range(20)]
+    api = FlakyApi(orders)
+    api._ensure_anti_content = lambda force=False: None
+    api._warm_anti_content = lambda: None
+    try:
+        paged = api.list_orders_paged(max_pages=2, page_size=10)
+        check("Q13 末页失败置 partial", paged.get("partial") is True, paged)
+        check("Q13 partial 时 success 仍为真（第 1 页可用）",
+              paged.get("success") is True, paged.get("success"))
+        detail = api.get_order_by_sn("261103-999999999999999")
+        check("Q13 partial 时返回 success=False（不是「查无此单」）",
+              detail.get("success") is False, detail)
+        check("Q13 错误里没有「未找到」结论",
+              "未找到" not in str(detail.get("error_msg")), detail.get("error_msg"))
     finally:
         anti_content.invalidate(ACCOUNT)
 
@@ -253,20 +350,22 @@ def scenario_pending_rule():
 
 
 def scenario_not_in_latest():
-    print("Q11 最新几笔里没有该单号 → 合并发货页再比一次")
+    print("Q11 当天没有、最新几页也没有 → 合并发货页再比一次")
     anti_content.store(ACCOUNT, "SIG_A")
+    empty_day = {"success": True, "result": {"totalItemNum": 0, "pageItems": []}}
     other = {"success": True, "result": {"totalItemNum": 1, "pageItems": [{
         "order_sn": "261102-000000000000001", "goods_id": "1", "spec": "别的规格",
         "shipping_status": 1, "pay_status": 2, "order_status_str": "已发货"}]}}
-    papers = [other, merge_ok()]
+    papers = [empty_day, other, merge_ok()]
     api = FakeApi(papers)
     api._ensure_anti_content = lambda force=False: None
     try:
         result = api.get_order_by_sn(ORDER_SN)
         check("Q11 合并发货页命中", result.get("success") is True, result)
         check("Q11 命中项带 spec", (result.get("order") or {}).get("spec") == SPEC, result)
-        check("Q11 只在最新一页 + 合并页各查一次",
-              len([c for c in api.calls if c["url"] == api.ORDER_LIST_URL]) == 1,
+        check("Q11 先按日期查一次、再查 30 天窗口，最后合并页",
+              len([c for c in api.calls if c["url"] == api.ORDER_LIST_URL]) == 2
+              and any(c["url"] == api.MERGE_ORDER_LIST_URL for c in api.calls),
               [c["url"] for c in api.calls])
     finally:
         anti_content.invalidate(ACCOUNT)
@@ -302,6 +401,8 @@ def main():
     scenario_merge_fallback()
     scenario_page_size()
     scenario_not_in_latest()
+    scenario_ascending_last_page()
+    scenario_paged_partial()
     scenario_pending_rule()
     scenario_background()
     print("\n结果: %d 通过, %d 失败" % (_results["pass"], _results["fail"]))

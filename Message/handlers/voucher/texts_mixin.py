@@ -17,6 +17,23 @@ class TextsMixin:
         )
 
     @staticmethod
+    def _serial_confirm_project_prefix(spec: str, order_sn: str = "") -> str:
+        """确认序列号时，把「本单买的是什么查询项目」一并发出去
+
+        客户确认的其实是「这台机器 + 这个查询项目」两件事；只让客户核对序列号，
+        他没法判断我们查的是不是他买的那一项（线上 2026-11-03 客户就是这么质疑的）。
+        没有查询项目时返回空串，退化成只核对序列号。
+        """
+        spec = (spec or "").strip()
+        if not spec:
+            return ""
+        lines = []
+        if order_sn:
+            lines.append(f"订单号：{order_sn}")
+        lines.append(f"📦 本次查询项目：{spec}")
+        return "\n".join(lines)
+
+    @staticmethod
     def _ship_spec_needed_text(order_sn: str, spec_count: int) -> str:
         """验机商品但没拿到规格时的话术：绝不先发货（发了就再也补不出报告）"""
         head = (f"📦 订单 {order_sn}\n" if order_sn else "")
@@ -50,7 +67,8 @@ class TextsMixin:
         if assumed:
             newest_note = "（店铺查到您刚拍下一单；如果这单不是您的，请把订单卡片发我核对）\n"
         elif newest:
-            newest_note = ("（您名下有多笔，这次按【最新一单】处理；要查更早的单，把订单号发我）\n")
+            newest_note = ("（您名下有多笔，这次按【最新一单】处理；要查更早的单，"
+                           "把那一单的订单卡片发我）\n")
         else:
             newest_note = ""
         return (

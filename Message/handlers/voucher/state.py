@@ -23,6 +23,11 @@ _SN_CONFIRM_TTL = 1800.0          # 等确认的有效期（秒）
 
 _SN_CONFIRMED_TTL = 1800.0        # 确认过的序列号有效期（秒），期间重复发不再问
 
+# 「同一会话刚确认过另一个设备标识」的迁移窗口（秒）。只在刚刚确认过时才算数：
+# 迁移等于替客户确认了一台他还没确认过的设备，窗口一长，订单卡里带出的旧序列号
+# 就会被连带放行、直接拿去查验机（2026-11-09 09:32 线上事故）。
+_SN_CONFIRM_MIGRATE_TTL = 300.0
+
 _serial_confirm_pending: Dict[str, Dict[str, Any]] = {}
 
 _serial_confirmed: Dict[str, Dict[str, Any]] = {}

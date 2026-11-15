@@ -238,15 +238,52 @@ class AutoReplyUI(QFrame):
         self.loadAccountsFromDB()
 
     def onStartAllAutoReply(self):
-        """开始所有符合条件的账号的自动回复"""
+        """启动所有本地在线、且尚未运行的账号自动回复。"""
         try:
-            eligible_accounts = [
-                acc_data for acc_data in self.accounts_data
-                if acc_data.get("status") == 1 and not auto_reply_manager.is_running(acc_data)
-            ]
+            eligible_accounts = []
+            already_running = []
+            not_online = []
+            for account_data in self.accounts_data:
+                # SQLite 通常返回 int，但旧库/迁移库也可能返回字符串 "1"。
+                # 两种都表示本地标记为在线，不能因此被批量启动误排除。
+                online = str(account_data.get("status", "")).strip() == "1"
+                running = auto_reply_manager.is_running(account_data)
+                if online and not running:
+                    eligible_accounts.append(account_data)
+                elif running:
+                    already_running.append(account_data)
+                else:
+                    not_online.append(account_data)
 
             if not eligible_accounts:
-                QMessageBox.information(self, "提示", "没有符合条件的账号可以启动自动回复。\n\n(需要账号状态为'在线'且当前未在回复中)")
+                running_names = ", ".join(str(a.get("username") or "未知账号")
+                                          for a in already_running)
+                offline_names = ", ".join(str(a.get("username") or "未知账号")
+                                          for a in not_online)
+                details = [
+                    {
+                        "username": account.get("username"),
+                        "status": account.get("status"),
+                        "running": auto_reply_manager.is_running(account),
+                    }
+                    for account in self.accounts_data
+                ]
+                self.logger.info(
+                    "开始所有自动回复：没有新任务 "
+                    f"total={len(self.accounts_data)} running={len(already_running)} "
+                    f"not_online={len(not_online)} details={details}"
+                )
+                lines = ["没有新的账号需要启动自动回复。"]
+                if already_running:
+                    lines.append(f"\n已在自动回复中（{len(already_running)}）：{running_names}")
+                if not_online:
+                    lines.append(
+                        f"\n本地账号状态不是在线（{len(not_online)}）：{offline_names}\n"
+                        "请点击“刷新”确认账号状态，或先点击对应账号的“上线”。"
+                    )
+                if not self.accounts_data:
+                    lines.append("\n当前页面没有加载账号，请点击“刷新”。")
+                QMessageBox.information(self, "提示", "".join(lines))
                 return
 
             reply = QMessageBox.question(

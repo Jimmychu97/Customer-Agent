@@ -215,7 +215,13 @@ class MessageHandlerMixin:
             if not customer_uid:
                 return
 
-            from Message.core.persistence import save_outgoing_raw, record_agent_session_message
+            from Message.core.persistence import (
+                SOURCE_MALL_CS,
+                save_outgoing_raw,
+                record_agent_session_message,
+            )
+            # 平台消息 ID 要一起落库：否则人工/自动两条链路会对同一条消息重复入库
+            msg_id = kwargs.get("msg_id") if isinstance(kwargs, dict) else getattr(kwargs, "msg_id", None)
             save_outgoing_raw(
                 shop_id=shop_id,
                 user_id=user_id,
@@ -223,12 +229,14 @@ class MessageHandlerMixin:
                 content=content,
                 msg_type="mall_cs",
                 channel=channel,
+                msg_id=str(msg_id) if msg_id else None,
             )
             record_agent_session_message(
                 channel=channel,
                 customer_uid=str(customer_uid),
                 role="assistant",
                 content=content,
+                source=SOURCE_MALL_CS,
             )
         except Exception as e:
             self.logger.debug(f"记录本店客服消息失败: {e}")

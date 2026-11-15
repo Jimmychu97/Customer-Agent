@@ -35,6 +35,7 @@ except Exception:
     pass
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("AGENT_SERIAL_FIRST", "0")  # 这些用例回归「老流程」；新流程见 test_serial_first_flow.py
 
 # 自测的临时数据库统一放到 temp/ 下，免得在项目根堆一堆 ship_guard_xxx 目录
 tempfile.tempdir = os.path.join(
@@ -491,6 +492,11 @@ async def main():
                 {"order_sn": "261030-000000000000002", "pending_shipment": False},
             ]}
 
+        def list_orders_paged(self, **k):
+            res = self.list_orders(**k)
+            return {"success": True, "pages": [1], "partial": False, "error_msg": "",
+                    "orders": res["orders"]}
+
         def list_pending_shipment_orders(self, **k):
             return {"success": True, "total": 0, "orders": [], "error_msg": ""}
 
@@ -500,6 +506,10 @@ async def main():
 
         def list_orders(self, **k):
             return {"success": False, "total": 0, "orders": [], "error_msg": "会话已过期"}
+
+        def list_orders_paged(self, **k):
+            return {"success": False, "orders": [], "pages": [], "partial": False,
+                    "error_msg": "会话已过期"}
 
         def list_pending_shipment_orders(self, **k):
             return {"success": False, "total": 0, "orders": [], "error_msg": "会话已过期"}
@@ -595,7 +605,32 @@ async def main():
     check("G24 限流+详情查不到+旧单 → 不自动用旧单（unavailable）",
           r["status"] == "unavailable", r)
 
-    shutil.rmtree(tmpdir, ignore_errors=True)
+    print("G25 参考待发货单必须能证明是本会话客户的（否则会补成别人的单号）")
+    h.reset()
+    with db.session_scope() as session:
+        session.query(Order).delete()
+    add_order(db, ORDER_SN, status=0)          # 本会话客户自己的单
+    other_sn = "261103-000000000000009"
+    orig_fetch = order_lookup._fetch_pending_orders
+    # Harness 把实例方法换成不联网的桩；这里要测真逻辑，直接调类方法
+    real_pick = vh.VoucherDetectionHandler._pick_pending_reference
+    try:
+        # 店里待发货只剩「别人的」那一笔：绝不能拿来给本会话客户补订单号
+        order_lookup._fetch_pending_orders = lambda *a, **k: [
+            {"order_sn": other_sn, "goods_id": GOODS_ID, "spec": SPEC_BOUGHT,
+             "goods_name": "苹果gsx验机"}]
+        picked = real_pick(h.h, SHOP_ID, USER_ID, CUST_UID)
+        check("G25 别人的唯一待发货单不被采用", picked is None, picked)
+
+        # 唯一那笔就是客户自己的 → 采用
+        order_lookup._fetch_pending_orders = lambda *a, **k: [
+            {"order_sn": ORDER_SN, "goods_id": GOODS_ID, "spec": SPEC_BOUGHT,
+             "goods_name": "苹果gsx验机"}]
+        picked = real_pick(h.h, SHOP_ID, USER_ID, CUST_UID)
+        check("G25 客户的单可作参考", (picked or {}).get("order_sn") == ORDER_SN, picked)
+    finally:
+        order_lookup._fetch_pending_orders = orig_fetch
+        shutil.rmtree(tmpdir, ignore_errors=True)
     print("\n合计: %d 通过 / %d 失败" % (_results["pass"], _results["fail"]))
     return 0 if _results["fail"] == 0 else 1
 

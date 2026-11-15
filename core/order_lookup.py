@@ -29,7 +29,9 @@ _SINGLEFLIGHT_WAIT = 15.0   # 等别人拉完结果的最长时间（秒）
 _DETAIL_RETRY_DELAYS = (2.0, 4.0)  # 订单详情命中限流后的重试间隔（秒）
 _DETAIL_COOLDOWN_ON_LIMIT = 60.0   # 订单详情重试仍被限流时的冷却时长（秒）
 _DETAIL_FAIL_TTL = 60.0            # 详情失败的负缓存（秒）
-_BROWSER_MIN_INTERVAL = 60.0        # 浏览器兜底的最小间隔（秒，按店铺）
+_BROWSER_MIN_INTERVAL = 60.0        # 待发货列表兜底的最小间隔（秒，按店铺）
+_BROWSER_DETAIL_MIN_INTERVAL = 5.0  # 按订单号查详情开浏览器的最小间隔（秒）
+_BROWSER_DETAIL_MAX_PER_MIN = 6     # 每分钟最多为「查详情」开几次浏览器
 _RELOGIN_MIN_INTERVAL = 1800.0      # 自动重新登录的最小间隔（秒，按店铺）
 _HTTP_BLOCK_SECONDS = 900.0         # HTTP 订单接口被风控后的熔断时长（秒，期间只走浏览器）
 _BROWSER_CACHE_TTL = 600.0          # 浏览器兜底结果缓存时长（秒，浏览器慢，缓存久一点）
@@ -46,22 +48,55 @@ _last_fetch_ok: Dict[str, bool] = {}    # shop -> 上次是否真拿到数据
 _inflight: Dict[str, threading.Event] = {}  # shop -> 正在请求的标记（单飞）
 _stats: Dict[str, Dict[str, int]] = {}  # shop -> 计数
 _browser_ts: Dict[str, float] = {}      # shop -> 上次浏览器兜底时间
+_browser_detail_hits: Dict[str, list] = {}  # shop -> 最近一分钟查详情的开浏览器时间
 _relogin_ts: Dict[str, float] = {}      # shop -> 上次自动重新登录时间
 _http_blocked_until: Dict[str, float] = {}  # shop -> HTTP 熔断截止时间
 _cache_ttl: Dict[str, float] = {}       # shop -> 该店铺缓存实际 TTL
 
 
-def _fetch_orders_via_browser(account_user_id: str) -> List[Dict[str, Any]]:
-    """浏览器兜底：用已登录的浏览器抓订单列表（单独函数，方便测试替换）"""
+def _clear_rate_limit_after_browser_success(shop_key: str) -> None:
+    """浏览器拿到有效订单后，清除已经恢复的店铺限流退避状态。
+
+    HTTP 熔断时间仍然保留，避免刚触发 40002 就立刻再次打 HTTP；浏览器
+    页面生成的新 anti-content 会在熔断结束后供下一次 HTTP 请求使用。
+    """
+    with _lock:
+        _limit_streak.pop(shop_key, None)
+        _cooldown_until.pop(shop_key, None)
+
+
+def _fetch_orders_via_browser(account_user_id: str,
+                              order_sn: Optional[str] = None) -> List[Dict[str, Any]]:
+    """浏览器兜底：用已登录的浏览器抓订单列表（单独函数，方便测试替换）
+
+    order_sn 非空时把那一单本身也带回来（按订单号里的日期收窄），
+    用来在 HTTP 长期被 40002 卡住的店铺里拿状态和 spec。
+    """
     try:
         from Channel.pinduoduo.utils.API.order_browser import (
             fetch_pending_orders_via_browser,
         )
 
-        return fetch_pending_orders_via_browser(str(account_user_id)) or []
+        return fetch_pending_orders_via_browser(str(account_user_id),
+                                                order_sn=order_sn) or []
     except Exception as e:
         logger.warning(f"[订单查询] 浏览器兜底异常: {e}")
         return []
+
+
+def _allow_browser_detail(shop_key: str) -> bool:
+    """按订单号查详情能不能再开一次浏览器（每店铺 5s 一次、每分钟最多 6 次）"""
+    now = time.time()
+    with _lock:
+        hits = [t for t in _browser_detail_hits.get(shop_key, []) if now - t < 60.0]
+        if len(hits) >= _BROWSER_DETAIL_MAX_PER_MIN:
+            logger.info(f"[订单查询] shop={shop_key} 一分钟内已开 {len(hits)} 次浏览器查详情，本次跳过")
+            return False
+        if hits and now - hits[-1] < _BROWSER_DETAIL_MIN_INTERVAL:
+            return False
+        hits.append(now)
+        _browser_detail_hits[shop_key] = hits
+    return True
 
 
 def _browser_login_expired() -> bool:
@@ -195,7 +230,6 @@ def _fetch_pending_orders(
 
     orders: List[Dict[str, Any]] = []
     ok = False
-    list_ok = False
     error_msg = ""
     try:
         from Channel.pinduoduo.utils.API.order_api import MmsOrderAPI
@@ -218,6 +252,10 @@ def _fetch_pending_orders(
         # 主口径：商家后台订单列表（recentOrderList），按「未发货+已支付」筛出待发货单。
         # 合并发货接口（mergeShippingMap）只含「可合并发货」的单，普通单在里面是空的，
         # 以前只认它就会把「有单」误判成「没有待发货订单」。
+        #
+        # 必须**翻页**：列表按时间升序返回，最新的单在最后一页。只看第 1 页必然漏掉
+        # 客户刚下的单（线上 2026-11-03 00:08：第 1 页 50 笔全是 261004 的老单），
+        # 于是「待发货 0 笔」→ 拿不到 spec → 发货后永远出不了报告。
         if not http_allowed:
             error_msg = "HTTP 订单接口风控熔断中"
             logger.info(
@@ -225,23 +263,25 @@ def _fetch_pending_orders(
                 f"直接走浏览器兜底")
             result = {"success": False, "orders": [], "error_msg": error_msg}
         else:
-            result = api.list_orders(page_num=1, page_size=50, order_type=0)
+            result = api.list_orders_paged(order_type=0)
         if result.get("success"):
             raw_orders = result.get("orders") or []
             orders = [o for o in raw_orders if o.get("pending_shipment")]
-            ok = True
-            list_ok = True
+            # 没拉全时：已经翻到待发货单就算成功（翻的正是最新几页，客户刚下的单就在里面）；
+            # 一笔都没翻到才不能下结论，交给兜底接口确认
+            ok = bool(orders) or not result.get("partial")
             logger.info(
                 f"[订单查询] shop={key} 订单列表命中待发货 {len(orders)} 笔"
-                f"（原始 {len(raw_orders)} 笔）"
+                f"（原始 {len(raw_orders)} 笔 页={result.get('pages')}"
+                f"{' 未拉全' if result.get('partial') else ''}）"
             )
-            # 有订单却没有一笔被判成待发货：把前几笔的判定字段打出来，下一轮就能定位
-            # 是「字段口径变了」还是「单没在第一页」（线上 21:5x 就是这种 0 笔）
+            # 有订单却没有一笔被判成待发货：把两端的判定字段打出来——第 1 页是最早的单，
+            # 末尾是刚下的单，一眼能看出是「字段口径变了」还是「新单不在翻到的页里」
             if raw_orders and not orders:
                 sample = [
                     {k: o.get(k) for k in ("order_sn", "shipping_status", "pay_status",
                                            "order_status_str", "spec")}
-                    for o in raw_orders[:3]
+                    for o in (raw_orders[:2] + raw_orders[-2:])
                 ]
                 logger.info(f"[订单查询] shop={key} 待发货判定样本 {sample}")
         else:
@@ -269,7 +309,10 @@ def _fetch_pending_orders(
 
         # 兜底 2：recentOrderList 被风控（40002，多半是 anti-content 过期）时，
         # 用已登录的浏览器打开订单页，抓页面自己发出的那次请求（签名由页面现算）。
-        if not list_ok and os.environ.get("ORDER_BROWSER_FALLBACK", "1") != "0":
+        # 触发条件不只是「HTTP 整体失败」：翻页只拉到一部分（风控打断）且一笔待发货都没
+        # 命中时同样要确认——线上 13:02:35 就是「页=[1] 未拉全 + 待发货 0 笔」，客户刚下
+        # 的单在没翻到的页里，报告于是永远出不来。
+        if not ok and os.environ.get("ORDER_BROWSER_FALLBACK", "1") != "0":
             with _lock:
                 allow = now - _browser_ts.get(key, 0.0) >= _BROWSER_MIN_INTERVAL
                 if allow:
@@ -285,6 +328,7 @@ def _fetch_pending_orders(
                 if browser_orders:
                     orders = browser_orders
                     ok = True
+                    _clear_rate_limit_after_browser_success(key)
                     with _lock:
                         _cache_ttl[key] = _BROWSER_CACHE_TTL
                     logger.info(
@@ -445,6 +489,29 @@ def _query_order_once(
         return None, f"异常: {e}"
 
 
+def _detail_from_browser(shop_key: str, shop_platform_id: Any, account_user_id: Any,
+                         order_sn: str) -> Optional[Dict[str, Any]]:
+    """HTTP 查不到时用浏览器兜底列表找这一单（页面自己算签名，不受 40002 影响）
+
+    浏览器抄的是「待发货」tab，所以只对**待发货**的单有效——而发货前要核对状态、要补
+    spec（查询项目/验机编码）的正是这一单。找不到返回 None（= 无法核对），
+    不能当成「没有这单」，否则会被误判成已发货。
+    """
+    if not _allow_browser_detail(shop_key):
+        return None
+    orders = _fetch_orders_via_browser(str(account_user_id), order_sn=order_sn)
+    if not orders and _browser_login_expired() and _maybe_auto_relogin(
+            shop_key, shop_platform_id, account_user_id):
+        orders = _fetch_orders_via_browser(str(account_user_id), order_sn=order_sn)
+    for order in orders or []:
+        if str(order.get("order_sn")) == str(order_sn):
+            logger.info(
+                f"[订单查询] 浏览器兜底命中订单 order_sn={order_sn} "
+                f"待发货={order.get('pending_shipment')} spec={order.get('spec')!r}")
+            return order
+    return None
+
+
 def get_order_detail(
     shop_platform_id: str,
     account_user_id: str,
@@ -500,16 +567,39 @@ def get_order_detail(
     _bump(shop_key, "detail_api_call")
     detail: Optional[Dict[str, Any]] = None
     error_msg = ""
-    delays = (0.0,) + _DETAIL_RETRY_DELAYS[:max(0, retries)]
-    for attempt, delay in enumerate(delays, start=1):
-        if delay:
-            time.sleep(delay)
-        detail, error_msg = _query_order_once(shop_platform_id, account_user_id, key)
-        if detail is not None or not _is_rate_limited(error_msg):
-            break
-        logger.warning(
-            f"[订单查询] 按订单号查询被限流（{error_msg}）order_sn={key} "
-            f"第 {attempt}/{len(delays)} 次未成功")
+    with _lock:
+        http_allowed = time.time() >= _http_blocked_until.get(shop_key, 0.0)
+    if not http_allowed:
+        # 本店铺 HTTP 已被判定风控（900s）：再打一次只会白等签名刷新（它拿着浏览器锁，
+        # 能拖 10 秒以上），直接走浏览器——页面自己算签名，稳定可用。
+        error_msg = "HTTP 订单接口风控熔断中"
+        logger.info(f"[订单查询] shop={shop_key} HTTP 熔断中，订单详情直接走浏览器 order_sn={key}")
+    else:
+        delays = (0.0,) + _DETAIL_RETRY_DELAYS[:max(0, retries)]
+        for attempt, delay in enumerate(delays, start=1):
+            if delay:
+                time.sleep(delay)
+            detail, error_msg = _query_order_once(shop_platform_id, account_user_id, key)
+            if detail is not None or not _is_rate_limited(error_msg):
+                break
+            logger.warning(
+                f"[订单查询] 按订单号查询被限流（{error_msg}）order_sn={key} "
+                f"第 {attempt}/{len(delays)} 次未成功")
+        if detail is None and _is_rate_limited(error_msg):
+            # 记下来：这个店铺 900s 内别再打 HTTP（省请求、也省签名刷新拖的时间）
+            with _lock:
+                _http_blocked_until[shop_key] = time.time() + _HTTP_BLOCK_SECONDS
+            logger.warning(
+                f"[订单查询] shop={shop_key} HTTP 接口被风控，熔断 "
+                f"{int(_HTTP_BLOCK_SECONDS)}s（订单详情期间改走浏览器）")
+
+    if detail is None:
+        # HTTP 这条路查不到（40002 风控 / 只拉到部分页 / 翻页没翻到）：改走浏览器。
+        # 浏览器由页面自己算签名，是风控期间唯一能拿到「状态 + spec」的路子。
+        detail = _detail_from_browser(shop_key, shop_platform_id, account_user_id, key)
+        if detail is not None:
+            error_msg = ""
+            _clear_rate_limit_after_browser_success(shop_key)
 
     rate_limited = _is_rate_limited(error_msg)
     if detail is not None:
@@ -590,10 +680,32 @@ def _local_pending_orders(shop_platform_id: str, from_uid: str, limit: int = 3):
         return []
 
 
-def pending_order_hint(shop_platform_id: str, account_user_id: str, from_uid: str) -> str:
-    """给 AI/客服话术用的「这个客户当前待发货订单」一句话（查不到返回空串）
+def _known_serial_line(shop_platform_id: str, from_uid: str) -> str:
+    """这个客户之前用过的序列号（orders 表里记着）：AI 据此不再重复索要"""
+    try:
+        from database import db_manager
+        from database.models import Order
 
-    AI 每次回复都会带着这条，从而不需要再让客户发订单卡片/抄订单号。
+        with db_manager.session_scope() as session:
+            row = (session.query(Order)
+                   .filter(Order.shop_id == str(shop_platform_id),
+                           Order.session_id == str(from_uid),
+                           Order.sn_imei.isnot(None), Order.sn_imei != "")
+                   .order_by(Order.id.desc()).first())
+            if row is None:
+                return ""
+            return (f"客户序列号 {row.sn_imei}"
+                    + (f"（订单号 {row.order_sn}）" if row.order_sn else ""))
+    except Exception as e:
+        logger.debug(f"[订单查询] 读取客户历史序列号失败: {e}")
+        return ""
+
+
+def pending_order_hint(shop_platform_id: str, account_user_id: str, from_uid: str) -> str:
+    """给 AI/客服话术用的「这个客户当前待发货订单 + 已知序列号」一句话（查不到返回空串）
+
+    AI 每次回复都会带着这条，从而不需要再让客户发订单卡片/抄订单号，
+    也不会在客户已经发过序列号时又问一遍。
     **必须只讲这个客户自己的单**：平台待发货列表是全店口径（无买家UID），
     只有本会话里出现过该订单号（客户发过订单卡片/订单号）才算他的，否则宁可留空。
     """
@@ -611,18 +723,22 @@ def pending_order_hint(shop_platform_id: str, account_user_id: str, from_uid: st
             x for x in (str(order.get("goods_name") or ""), str(order.get("spec") or "")) if x)
         return f"订单号 {order.get('order_sn')}" + (f"（{desc}）" if desc else "")
 
+    hint = ""
     if status in ("unique", "common", "mixed") and orders:
         mine = [o for o in orders if str(o.get("order_sn") or "") in owned]
         if len(mine) == 1:
-            return _desc(mine[0])
-        if len(mine) > 1:
+            hint = _desc(mine[0])
+        elif len(mine) > 1:
             newest = max(mine, key=lambda o: (int(o.get("order_time") or 0),
                                               str(o.get("order_sn") or "")))
-            return _desc(newest) + f"（共 {len(mine)} 笔，按最新一单）"
-        return ""      # 平台上这些单都不确定是他的 → 不讲，避免泄漏别人的订单
-    if local:
-        return f"订单号 {local[0]['order_sn']}（平台状态待核对）"
-    return ""
+            hint = _desc(newest) + f"（共 {len(mine)} 笔，按最新一单）"
+    elif local:
+        hint = f"订单号 {local[0]['order_sn']}（平台状态待核对）"
+
+    serial = _known_serial_line(shop_platform_id, from_uid)
+    if serial:
+        hint = f"{hint}；{serial}" if hint else serial
+    return hint
 
 
 def clear_cache() -> None:
@@ -638,6 +754,7 @@ def clear_cache() -> None:
         _last_fetch_ok.clear()
         _stats.clear()
         _browser_ts.clear()
+        _browser_detail_hits.clear()
         _relogin_ts.clear()
         _http_blocked_until.clear()
         _cache_ttl.clear()

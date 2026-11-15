@@ -261,7 +261,8 @@ class LifecycleMixin:
                             self.logger.debug(f"等待任务取消时出错: {ex}")
 
                     # 重连时只清理 WS 资源，不停止消费者；主动停止时才完整清理
-                    await self._cleanup_ws_resources(queue_name, stop_consumer=is_stopped)
+                    await self._cleanup_ws_resources(queue_name, stop_consumer=is_stopped,
+                                                close_ws=websocket)
                     return is_stopped
 
                 except asyncio.CancelledError:
@@ -273,22 +274,31 @@ class LifecycleMixin:
                                 await asyncio.wait_for(t, timeout=3.0)
                             except (asyncio.CancelledError, asyncio.TimeoutError, asyncio.InvalidStateError):
                                 pass
-                    await self._cleanup_ws_resources(queue_name, stop_consumer=True)
+                    await self._cleanup_ws_resources(queue_name, stop_consumer=True,
+                                                     close_ws=websocket)
                     return True
 
         except ws_exceptions.ConnectionClosed as e:
             self.status_manager.update_status(shop_id, user_id, username, ConnectionState.ERROR, str(e))
             self.logger.warning(f"WebSocket连接关闭: {shop_id}-{username}, code={getattr(e, 'code', '?')}, 将重连")
             try:
-                await self._cleanup_ws_resources(f"pdd_{shop_id}", stop_consumer=False)
+                await self._cleanup_ws_resources(f"pdd_{shop_id}", stop_consumer=False,
+                                                 close_ws=locals().get("websocket"))
             except RuntimeError:
                 pass
             return False
         except Exception as e:
+            # 停机时事件循环已关闭 / 连接被主动关闭：不是故障，不报 ERROR、也不重连
+            # （线上 09:32:39 三个账号各刷一条「WebSocket连接错误: Event loop is closed」）
+            if ("event loop is closed" in str(e).lower()
+                    or (self._stop_event and self._stop_event.is_set())):
+                self.logger.debug(f"WebSocket连接在停机时结束: {shop_id}-{username}")
+                return True
             self.status_manager.update_status(shop_id, user_id, username, ConnectionState.ERROR, str(e))
             self.logger.error(f"WebSocket连接错误: {shop_id}-{username}, 错误: {str(e)}")
             try:
-                await self._cleanup_ws_resources(f"pdd_{shop_id}", stop_consumer=False)
+                await self._cleanup_ws_resources(f"pdd_{shop_id}", stop_consumer=False,
+                                                 close_ws=locals().get("websocket"))
             except RuntimeError:
                 pass
             return False
@@ -342,6 +352,9 @@ class LifecycleMixin:
             if self.ws:
                 await self._safe_close_websocket(self.ws)
                 self.ws = None
+
+            # 全局停服才需要「把所有连接一次性关掉」；单账号重连只关它自己那条
+            await self.resource_manager.cleanup_all()
 
             self.logger.info("所有连接已停止")
 
@@ -596,12 +609,17 @@ class LifecycleMixin:
             else:
                 self.logger.error(f"清理Cookie健康检查任务列表失败: {e}")
 
-    async def _cleanup_ws_resources(self, queue_name: str, stop_consumer: bool = True):
+    async def _cleanup_ws_resources(self, queue_name: str, stop_consumer: bool = True,
+                                    close_ws: Any = None):
         """清理WS相关资源。
 
         Args:
             queue_name: 消息队列名
             stop_consumer: 是否停止消息消费者（重连时=False，真正停止时=True）
+            close_ws: 本次要关掉的那条连接。**只关它**：以前这里调
+                resource_manager.cleanup_all()，它会把进程里所有账号的 WebSocket 一起关掉
+                ——线上 2026-11-03 一个账号 1006 断线，另外两个账号跟着断（日志
+                「所有WebSocket连接已清理」出现在单账号重连过程中）。
         """
         from Message import message_consumer_manager
 
@@ -609,7 +627,8 @@ class LifecycleMixin:
             await self.cleanup_processing_tasks()
             await self._cleanup_heartbeat_tasks()
             await self._cleanup_health_tasks()
-            await self.resource_manager.cleanup_all()
+            if close_ws is not None:
+                await self.resource_manager.close_websocket(close_ws)
 
             if stop_consumer:
                 # 注意：不在这里清 _reconnect_tasks，避免与 stop_account 的 dict 操作冲突
@@ -621,7 +640,8 @@ class LifecycleMixin:
                 except Exception as e:
                     self.logger.warning(f"停止消息消费者失败: {queue_name}, {e}")
 
-            self.ws = None
+            if close_ws is not None and self.ws is close_ws:
+                self.ws = None
 
         except RuntimeError as e:
             if "event loop" in str(e).lower():
@@ -630,9 +650,9 @@ class LifecycleMixin:
             else:
                 self.logger.error(f"清理WS资源失败: {e}")
 
-    async def _cleanup_resources(self, queue_name: str):
+    async def _cleanup_resources(self, queue_name: str, close_ws: Any = None):
         """完整清理所有资源（停止时调用）"""
-        await self._cleanup_ws_resources(queue_name, stop_consumer=True)
+        await self._cleanup_ws_resources(queue_name, stop_consumer=True, close_ws=close_ws)
 
 
 # 延迟导入避免循环依赖
