@@ -36,6 +36,17 @@ def _extract_imei(text: str) -> Optional[str]:
             return candidate
     return None
 
+def _extract_android_serial(text: str) -> Optional[str]:
+    """提取常见安卓序列号候选，保留原字符，不推断品牌。"""
+    pattern = r'(?<![A-Za-z0-9])(?:S/N|SN|Serial\s*Number|序列号)(?:\s*[:：]\s*|\s+)([A-Za-z0-9]{16}|[A-Za-z0-9]{11})(?![A-Za-z0-9])'
+    for match in re.finditer(pattern, text, re.IGNORECASE):
+        return match.group(1).upper()
+    for line in text.splitlines():
+        candidate = line.strip().upper()
+        if (re.fullmatch(r'(?:[A-Z0-9]{16}|[A-Z0-9]{11})', candidate)
+                and re.search(r'[A-Z]', candidate) and re.search(r'[0-9]', candidate)):
+            return candidate
+    return None
 def _extract_serial(text: str) -> Optional[str]:
     """提取苹果序列号（10或12位字母数字，支持带空格格式）
     - 字符集：A-Z + 0-9，排除 I、O
@@ -46,6 +57,10 @@ def _extract_serial(text: str) -> Optional[str]:
     必须先走原文这一轮：直接去掉空白会把上一行的型号（如 MQ1C3CH/A 结尾的 A）
     和序列号粘成 11 位，导致序列号漏识别（服务器日志 2026-09-22 07:38 / 07:40 实际情况）。
     """
+    android_serial = _extract_android_serial(text)
+    if android_serial:
+        return android_serial
+
     APPLE_CHARS = r'[A-HJ-NP-Z0-9]'
     normalized = text.replace('o', '0').replace('O', '0').upper()
 
